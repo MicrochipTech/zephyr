@@ -1,0 +1,53 @@
+/*
+ * Copyright (c) 2026 Microchip Technology Inc.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* DEC155x desktop glue logic (dglue) scenario bench: this Host EVB plays the
+ * PCH, the board rails and the PSU for a DEC1551 Target.
+ * Use with boards/dglue_bench.conf:
+ *   -DEXTRA_CONF_FILE=boards/dglue_bench.conf
+ *   -DEXTRA_DTC_OVERLAY_FILE=boards/dglue_bench.overlay
+ *
+ * Wiring (all VTR1 3.3 V on both boards), plus a common GND. The eSPI
+ * wiring (VTR2 1.8 V) is unchanged.
+ *
+ * Host outputs -> Target glue inputs (dglue-out-gpios, in this order):
+ *   0 Host GPIO106 J10.3   -> Target GPIO112 V5_ALW_MON (AC present)
+ *   1 Host GPIO025 J10.4   -> Target GPIO046 V3_S5      (S5 rail good)
+ *   2 Host GPIO226 J10.6   -> Target GPIO036 PWRGD_PS   (PSU power good)
+ *   3 Host GPIO104 J4.2    -> Target GPIO221 SLP_SUS#   (from PCH)
+ *   4 Host GPIO105 J4.4    -> Target GPIO023 PWRBTN#    (front-panel button)
+ *
+ * Target glue outputs -> Host inputs (dglue-in-gpios, in this order):
+ *   0 Host GPIO003 TP40.2  <- Target GPIO106 DPWROK
+ *   1 Host GPIO202 J10.5   <- Target GPIO226 RSMRST#
+ *   2 Host GPIO004 TP40.1  <- Target GPIO062 PWR_GOOD_3V (SYS_PWROK)
+ *   3 Host GPIO140 TP252.1 <- Target GPIO125 PLTRST_2#
+ *   4 Host GPIO057 J10.2   <- Target GPIO057 PS_ON# (open drain: pull-up here)
+ *   5 Host GPIO132 TP252.2 <- Target GPIO121 SIO_PWRBTN# (EC -> PCH button)
+ *
+ * GPIO057, GPIO202 and GPIO025 are also espi-gpios[3]/[4]/[6]
+ * (VCC_PWRGD, TARGET_nREADY, Host_nREADY); dglue_bench.conf turns those
+ * uses off so only the hdglue module touches them.
+ */
+
+#include <zephyr/dt-bindings/gpio/gpio.h>
+#include <zephyr/dt-bindings/gpio/microchip-xec-gpio.h>
+
+/ {
+	zephyr,user {
+		dglue-out-gpios = <MCHP_GPIO_DECODE_106 GPIO_ACTIVE_HIGH>,
+				  <MCHP_GPIO_DECODE_025 GPIO_ACTIVE_HIGH>,
+				  <MCHP_GPIO_DECODE_226 GPIO_ACTIVE_HIGH>,
+				  <MCHP_GPIO_DECODE_104 GPIO_ACTIVE_HIGH>,
+				  <MCHP_GPIO_DECODE_105 GPIO_ACTIVE_HIGH>;
+		dglue-in-gpios = <MCHP_GPIO_DECODE_003 GPIO_ACTIVE_HIGH>,
+				 <MCHP_GPIO_DECODE_202 GPIO_ACTIVE_HIGH>,
+				 <MCHP_GPIO_DECODE_004 GPIO_ACTIVE_HIGH>,
+				 <MCHP_GPIO_DECODE_140 GPIO_ACTIVE_HIGH>,
+				 <MCHP_GPIO_DECODE_057 (GPIO_ACTIVE_HIGH | GPIO_PULL_UP)>,
+				 <MCHP_GPIO_DECODE_132 GPIO_ACTIVE_HIGH>;
+	};
+};

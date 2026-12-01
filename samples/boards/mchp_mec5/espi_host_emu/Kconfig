@@ -81,4 +81,16 @@ config SAMPLE_VPGGL_SHELL
 	  the console (polled UART reader, not the Zephyr shell). The scripted
 	  sequence stops after PLTRST# is de-asserted; commands stay available.
 
+config SAMPLE_DGLUE_HOST
+	bool "hdglue PCH/board model for the DEC155x desktop glue scenarios"
+	depends on !SAMPLE_VPGGL_SHELL
+	help
+	  This Host plays the PCH, the board rails and the PSU for a DEC155x
+	  Target: GPIOs in zephyr,user dglue-out-gpios drive the Target glue
+	  inputs, GPIOs in dglue-in-gpios watch the Target glue outputs with
+	  time-stamped edges (boards/dglue_bench.overlay). Commands are typed
+	  as `hdglue ...` on the console (polled UART reader, not the Zephyr
+	  shell). main() configures the pins and stops before the eSPI link is
+	  brought up; ESPI_nRESET stays asserted.
+
 source "Kconfig.zephyr"

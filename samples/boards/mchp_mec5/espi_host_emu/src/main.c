@@ -27,6 +27,7 @@ LOG_MODULE_REGISTER(app, CONFIG_LOG_DEFAULT_LEVEL);
 #include "espi_debug.h"
 #include "espi_hc_emu.h"
 #include "vpggl_host.h"
+#include "dglue_host.h"
 
 struct espi_status_data {
 	void *buf;
@@ -131,7 +132,11 @@ int main(void)
 	 * TARGET_nREADY as input. Board has pull-up jumper installed on this pin.
 	 */
 	LOG_INF("Init eSPI HC emulation using QSPI0");
-	ret = espi_hc_emu_init(MHZ(4));
+	/* dglue bench: 1 MHz gives the DEC1551's IO1 response more margin at
+	 * the Host sampling edge (at 4 MHz the first response bit was read
+	 * one clock early: 0x0F WAIT_STATE seen as 0x07).
+	 */
+	ret = espi_hc_emu_init(IS_ENABLED(CONFIG_SAMPLE_DGLUE_HOST) ? MHZ(1) : MHZ(4));
 	if (ret) {
 		spin_on((uint32_t)__LINE__, ret);
 		goto app_exit;
@@ -144,6 +149,19 @@ int main(void)
 	if (ret) {
 		spin_on((uint32_t)__LINE__, ret);
 		goto app_exit;
+	}
+
+	/* dglue bench: this Host plays the PCH and the board. Configure the
+	 * bench pins, start the hdglue console and stop here: the eSPI link
+	 * stays in reset, like a PCH before RSMRST# rises.
+	 */
+	if (IS_ENABLED(CONFIG_SAMPLE_DGLUE_HOST)) {
+		ret = dglue_host_start(&hc);
+		if (ret) {
+			spin_on((uint32_t)__LINE__, ret);
+			goto app_exit;
+		}
+		return 0;
 	}
 
 	LOG_INF("Signal Target Host is ready");
