@@ -1469,25 +1469,49 @@ int espi_hc_emu_get_config(struct espi_hc_context *hc, uint16_t config_offset,
 	emsg->crc8 = crc8_finalize(emsg->crc8);
 	emsg->buf[3] = emsg->crc8;
 
-	ret = espi_hc_emu_xfr((const uint8_t *)emsg->buf, 4u, ersp->buf, 8u);
+	/* The target may answer with one or more WAIT_STATEs (0x0F) before the
+	 * real response (seen with DEC1551). As in PUT_IOWR, clock in more
+	 * bytes than needed and skip the WAIT_STATEs; extra clocks read 1s.
+	 */
+	const uint8_t rsp_len = 32u;
+
+	ret = espi_hc_emu_xfr((const uint8_t *)emsg->buf, 4u, ersp->buf, rsp_len);
 	if (ret) {
 		return ret;
 	}
 
+	uint8_t n = 0u;
+
+	while (n < (rsp_len - 8u) && ersp->buf[n] == ESPI_RESP_CODE_RESP_WAIT) {
+		n++;
+	}
+	if (n != 0u) {
+		LOG_INF("GET_CONFIGURATION: skipped %u WAIT_STATE(s)", n);
+	}
+
+	const uint8_t *r = &ersp->buf[n];
+
 	rsp_crc8 = crc8_init();
-	rsp_crc8 = crc8_update(rsp_crc8, (const void *)ersp->buf, 7u);
+	rsp_crc8 = crc8_update(rsp_crc8, (const void *)r, 7u);
 	rsp_crc8 = crc8_finalize(rsp_crc8);
 
-	if (rsp_crc8 != ersp->buf[7]) {
-		LOG_ERR("GET_CONFIGURATION: CRC error: expected=0x%02x calc=0x%02x",
-			rsp_crc8, ersp->buf[7]);
+	if (rsp_crc8 != r[7]) {
+		LOG_ERR("GET_CONFIGURATION: CRC error: computed=0x%02x received=0x%02x",
+			rsp_crc8, r[7]);
+		LOG_ERR("GET_CONFIGURATION: raw response (%u WAIT skipped) %02x %02x %02x %02x "
+			"%02x %02x %02x %02x | first 12 bytes %02x %02x %02x %02x %02x %02x "
+			"%02x %02x %02x %02x %02x %02x",
+			n, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], ersp->buf[0],
+			ersp->buf[1], ersp->buf[2], ersp->buf[3], ersp->buf[4], ersp->buf[5],
+			ersp->buf[6], ersp->buf[7], ersp->buf[8], ersp->buf[9], ersp->buf[10],
+			ersp->buf[11]);
 		*cmd_status = 0xffffu;
 		return -EIO;
 	}
 
-	status = ((uint16_t)ersp->buf[6] << 8) | ersp->buf[5];
-	cfg = (((uint32_t)ersp->buf[4] << 24) | ((uint32_t)ersp->buf[3] << 16)
-	       | ((uint32_t)ersp->buf[2] << 8) | (uint32_t)ersp->buf[1]);
+	status = ((uint16_t)r[6] << 8) | r[5];
+	cfg = (((uint32_t)r[4] << 24) | ((uint32_t)r[3] << 16)
+	       | ((uint32_t)r[2] << 8) | (uint32_t)r[1]);
 	*config = cfg;
 	*cmd_status = status;
 
