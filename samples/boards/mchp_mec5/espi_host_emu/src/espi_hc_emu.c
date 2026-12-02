@@ -2063,7 +2063,8 @@ int espi_hc_set_ct_vwire(struct espi_hc_context *hc, uint8_t host_index,
 		return -EINVAL; /* trying to touch not implemented(rsvd) */
 	}
 
-	if (ctvw->levels ^ mask) { /* changing state? */
+	/* changing state? (compare this wire only, not the whole group) */
+	if ((ctvw->levels & mask) != (level ? mask : 0u)) {
 		/* change state value and set corresponding valid bit */
 		if (level) {
 			ctvw->levels |= mask;
