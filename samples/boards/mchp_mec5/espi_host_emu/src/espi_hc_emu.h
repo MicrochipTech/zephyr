@@ -219,6 +219,28 @@ int espi_hc_ctx_emu_flash_read(struct espi_hc_context *hc, uint32_t addr, uint16
  */
 int espi_hc_ctx_emu_flash_erase(struct espi_hc_context *hc, uint32_t addr, uint32_t size);
 
+/* Write len bytes from data to target-attached flash (TAFS) at addr. len is 1..64 and the
+ * request must stay inside one 256-byte flash page (the flash wraps inside the page and the
+ * target does not split). The bytes should be erased first: the flash only clears bits.
+ * The caller erases first and reads back to verify. data must not point into hc->emsg or
+ * hc->ersp. Needs espi_hc_ctx_emu_taf_init(). One request outstanding; single context,
+ * single thread.
+ * Returns 0, or
+ *  -EINVAL     hc or data NULL, init not done, len 0 or > 64, page crossing (nothing sent)
+ *  -ETIMEDOUT  FLASH_NP_FREE not seen: nothing sent. Completion not seen in time: the bytes
+ *              may be written; the next request first waits for the write timeout.
+ *  -ENODATA    the target reported failure (Unsuccessful Completion 0x0E/0x0C):
+ *              protection, range, or the program did not finish; the bytes may be partly
+ *              written
+ *  -EIO        protocol error (response code, NO_RESPONSE, WAIT limit, completion cycle not
+ *              0x06, CRC, stale completions not cleared)
+ *  other       transport and GET_STATUS errors, passed up unchanged
+ * After -EIO or another error once the request was sent the outcome is unknown. After any
+ * error other than -EINVAL, erase the block and write again.
+ */
+int espi_hc_ctx_emu_flash_write(struct espi_hc_context *hc, uint32_t addr, const uint8_t *data,
+				uint16_t len);
+
 int espi_hc_ctx_emu_update_t2c_vw(struct espi_hc_context *hc, struct espi_hc_vw *vws,
 				  uint8_t nvws);
 

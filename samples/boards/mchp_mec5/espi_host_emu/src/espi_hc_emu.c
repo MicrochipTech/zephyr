@@ -43,12 +43,17 @@ LOG_MODULE_DECLARE(app);
 #define ESPI_CYCLE_FLASH_CMPL_TAF_DATA	0x0fu /* TAFS read completion with data */
 #define ESPI_CYCLE_FLASH_CMPL_UNSUCC	0x0eu /* Unsuccessful Completion (only or last) */
 #define ESPI_CYCLE_FLASH_CMPL_UNSUCC_LAST 0x0cu /* Unsuccessful Completion, last of a split */
-#define ESPI_CYCLE_FLASH_CMPL_NODATA	0x06u /* Successful Completion without data (erase) */
+/* Successful Completion without data (erase, write) */
+#define ESPI_CYCLE_FLASH_CMPL_NODATA	0x06u
 #define ESPI_CYCLE_FLASH_READ		0x00u /* PUT_FLASH_NP cycle: Flash Read */
 #define ESPI_CYCLE_FLASH_ERASE		0x02u /* PUT_FLASH_NP cycle: Flash Erase */
+#define ESPI_CYCLE_FLASH_WRITE		0x01u /* PUT_FLASH_NP cycle: Flash Write */
 #define ESPI_TAF_RSP_DEFER_LEN		4u /* resp, status (2), CRC8 */
 #define ESPI_HC_TAF_WAIT_MAX		64u /* bytes read while waiting for the response code */
-/* FLASH_NP_FREE wait (all requests), read completion wait, shortest quiet window */
+/* FLASH_NP_FREE wait (all requests), read and write completion wait, shortest quiet window.
+ * For write a placeholder until the GD25LR512MF page program maximum and the target's
+ * program poll timeout are checked: the host must wait longer than the target.
+ */
 #define ESPI_HC_TAF_TIMEOUT_MS		1000u
 #define ESPI_HC_TAF_POLL_MS		10u /* read: GET_STATUS poll interval */
 /* Erase completion wait. Placeholder until the GD25LR512MF 64 KB erase maximum is checked:
@@ -60,6 +65,8 @@ LOG_MODULE_DECLARE(app);
 BUILD_ASSERT(ESPI_HC_TAF_ERASE_TIMEOUT_MS <= UINT16_MAX, "taf_dirty_ms is 16 bits");
 #define ESPI_HC_TAF_DRAIN_MAX		4u /* stale completions dropped per request */
 #define ESPI_HC_TAF_MAX_PAYLOAD		64u /* 40h b[10:8] = 001b set by the host */
+/* Longest PUT_FLASH_NP: header (8), data, CRC8 */
+BUILD_ASSERT(9u + ESPI_HC_TAF_MAX_PAYLOAD <= ESPI_HC_EMU_MSG_BUFF_LEN, "emsg too small");
 #define ESPI_CYCLE_PC_MEM_WR32		0x01u /* Fig. 34 */
 #define ESPI_CYCLE_PC_MEM_RD64_NP	0x02u /* Fig. 36 */
 #define ESPI_CYCLE_PC_MEM_WR64		0x03u /* Fig. 34 */
@@ -1853,18 +1860,21 @@ int espi_hc_set_ct_vwire(struct espi_hc_context *hc, uint8_t host_index,
 	return 0;
 }
 
-/* PUT_FLASH_NP for TAFS. Frame (9 bytes, matches the RVP capture
+/* PUT_FLASH_NP for TAFS. Frame (9 + data_len bytes; matches the RVP capture
  * "PUT_FLASH_NP(SAF) Flash Read(00) tag len addr CRC"):
- *   [0x0A][cycle][tag[3:0]<<4 | len[11:8]][len[7:0]][addr[31:24]..addr[7:0]][CRC8]
- * For a read, len is the byte count. For an erase, it is the TAFS block size code
- * (Microchip eSPI Block v1.5 Figure 8-1). A write also carries data after the address; that
- * is not built here yet.
+ *   [0x0A][cycle][tag[3:0]<<4 | len[11:8]][len[7:0]][addr[31:24]..addr[7:0]][data][CRC8]
+ * The length field is the byte count for a read and a write, and the TAFS block size code for
+ * an erase (Microchip eSPI Block v1.5 Figure 8-1). Only a write carries data (data_len bytes
+ * after the address; the length field must then equal data_len); read and erase pass NULL, 0.
+ * data must not point into hc->emsg or hc->ersp (both are cleared first). The CRC8 covers
+ * every byte before it.
  * The immediate response is DEFER (Microchip eSPI Block v1.5 sec 8.13). The DEFER response
  * is taken to be: resp, status[7:0], status[15:8], CRC8 over the first three bytes.
  * Verified on the bench 2026-11-16 and 2026-11-23.
  */
 static int taf_put_flash_np(struct espi_hc_context *hc, uint8_t cycle, uint8_t tag,
-			    uint16_t len_field, uint32_t addr, uint16_t *status)
+			    uint16_t len_field, uint32_t addr, const uint8_t *data,
+			    uint16_t data_len, uint16_t *status)
 {
 	int ret = 0;
 	uint8_t crc8 = 0, rsp_crc8 = 0;
@@ -1872,7 +1882,9 @@ static int taf_put_flash_np(struct espi_hc_context *hc, uint8_t cycle, uint8_t t
 	size_t n = 0;
 	const size_t max_rsp_len = ESPI_HC_TAF_WAIT_MAX;
 
-	if (!hc || !status || tag > 0x0fu || len_field > 0x0fffu) {
+	if (!hc || !status || tag > 0x0fu || len_field > 0x0fffu ||
+	    data_len > ESPI_HC_TAF_MAX_PAYLOAD ||
+	    (data_len && (!data || len_field != data_len))) {
 		return -EINVAL;
 	}
 
@@ -1890,13 +1902,16 @@ static int taf_put_flash_np(struct espi_hc_context *hc, uint8_t cycle, uint8_t t
 	emsg->buf[5] = (uint8_t)(addr >> 16);
 	emsg->buf[6] = (uint8_t)(addr >> 8);
 	emsg->buf[7] = (uint8_t)addr;
+	if (data_len) {
+		memcpy(&emsg->buf[8], data, data_len);
+	}
 
 	crc8 = crc8_init();
-	crc8 = crc8_update(crc8, (const void *)emsg->buf, 8u);
+	crc8 = crc8_update(crc8, (const void *)emsg->buf, 8u + data_len);
 	crc8 = crc8_finalize(crc8);
-	emsg->buf[8] = crc8;
+	emsg->buf[8u + data_len] = crc8;
 
-	ret = espi_hc_emu_xfr((const uint8_t *)emsg->buf, 9u, ersp->buf, max_rsp_len);
+	ret = espi_hc_emu_xfr((const uint8_t *)emsg->buf, 9u + data_len, ersp->buf, max_rsp_len);
 	if (ret) {
 		return ret;
 	}
@@ -1946,7 +1961,7 @@ int espi_hc_ctx_emu_put_flash_np_read(struct espi_hc_context *hc, uint32_t addr,
 		return -EINVAL;
 	}
 
-	return taf_put_flash_np(hc, ESPI_CYCLE_FLASH_READ, tag, len, addr, status);
+	return taf_put_flash_np(hc, ESPI_CYCLE_FLASH_READ, tag, len, addr, NULL, 0u, status);
 }
 
 /* GET_FLASH_C (0x0B). Successful TAFS read completion is cycle 0x0F, then tag/len (2 bytes),
@@ -2113,7 +2128,7 @@ int espi_hc_ctx_emu_get_flash_c(struct espi_hc_context *hc, uint8_t *tag, uint8_
 	return 0;
 }
 
-/* ---- TAFS general read and erase ---- */
+/* ---- TAFS general read, erase and write ---- */
 
 /* GET_FLASH_C completion buffer: header (2 bytes), data (up to 64), status (2 bytes), CRC8.
  * One buffer for the single host context; the request path is single-threaded.
@@ -2264,6 +2279,8 @@ int espi_hc_ctx_emu_taf_init(struct espi_hc_context *hc)
 /* One TAFS request, one outstanding: drain after an earlier failure, drop stale completions,
  * wait FLASH_NP_FREE, send PUT_FLASH_NP with the next tag, wait FLASH_C_AVAIL up to
  * timeout_ms, then fetch the completion with this tag (others are dropped).
+ * data/data_len (write payload; NULL, 0 otherwise) go to taf_put_flash_np() unchanged. The
+ * caller checks its own arguments first, so a bad request takes no tag.
  * *tag_used is set once a tag is taken (0 = no request sent). On 0, the completion cycle was
  * want_cycle, *dlen is its data length and the data is in taf_cbuf[2..]. *elapsed_ms is the
  * time from just before the request to fetching its own completion (0 if not reached).
@@ -2272,8 +2289,9 @@ int espi_hc_ctx_emu_taf_init(struct espi_hc_context *hc)
  * unexpected cycle): it is consumed, so nothing is left to drain.
  */
 static int taf_transact(struct espi_hc_context *hc, uint8_t cycle, uint16_t len_field,
-			uint32_t addr, uint8_t want_cycle, uint32_t timeout_ms, uint32_t poll_ms,
-			uint8_t *tag_used, size_t *dlen, uint32_t *elapsed_ms)
+			uint32_t addr, const uint8_t *data, uint16_t data_len, uint8_t want_cycle,
+			uint32_t timeout_ms, uint32_t poll_ms, uint8_t *tag_used, size_t *dlen,
+			uint32_t *elapsed_ms)
 {
 	uint16_t status = 0;
 	uint32_t ndrop = 0, t0 = 0;
@@ -2324,7 +2342,7 @@ static int taf_transact(struct espi_hc_context *hc, uint8_t cycle, uint16_t len_
 	/* From here a completion for this tag may still arrive if the request fails */
 	hc->taf_dirty_ms = (uint16_t)MAX(timeout_ms, ESPI_HC_TAF_TIMEOUT_MS);
 	t0 = k_uptime_get_32();
-	ret = taf_put_flash_np(hc, cycle, tag, len_field, addr, &status);
+	ret = taf_put_flash_np(hc, cycle, tag, len_field, addr, data, data_len, &status);
 	if (ret) {
 		return ret;
 	}
@@ -2389,8 +2407,9 @@ static int taf_flash_read(struct espi_hc_context *hc, uint32_t addr, uint16_t le
 		return -EINVAL;
 	}
 
-	ret = taf_transact(hc, ESPI_CYCLE_FLASH_READ, len, addr, ESPI_CYCLE_FLASH_CMPL_TAF_DATA,
-			   ESPI_HC_TAF_TIMEOUT_MS, ESPI_HC_TAF_POLL_MS, tag_used, &dlen, &elapsed);
+	ret = taf_transact(hc, ESPI_CYCLE_FLASH_READ, len, addr, NULL, 0u,
+			   ESPI_CYCLE_FLASH_CMPL_TAF_DATA, ESPI_HC_TAF_TIMEOUT_MS,
+			   ESPI_HC_TAF_POLL_MS, tag_used, &dlen, &elapsed);
 	if (ret) {
 		return ret;
 	}
@@ -2467,7 +2486,7 @@ static int taf_flash_erase(struct espi_hc_context *hc, uint32_t addr, uint32_t s
 		return -ENOTSUP;
 	}
 
-	return taf_transact(hc, ESPI_CYCLE_FLASH_ERASE, taf_erase_sizes[i].code, addr,
+	return taf_transact(hc, ESPI_CYCLE_FLASH_ERASE, taf_erase_sizes[i].code, addr, NULL, 0u,
 			    ESPI_CYCLE_FLASH_CMPL_NODATA, ESPI_HC_TAF_ERASE_TIMEOUT_MS,
 			    ESPI_HC_TAF_ERASE_POLL_MS, tag_used, &dlen, elapsed_ms);
 }
@@ -2488,6 +2507,61 @@ int espi_hc_ctx_emu_flash_erase(struct espi_hc_context *hc, uint32_t addr, uint3
 			ret, elapsed);
 	} else {
 		LOG_INF("TAF erase 0x%08x size %u (no request sent) -> %d", addr, size, ret);
+	}
+
+	return ret;
+}
+
+/* Page Program wraps inside a 256-byte page and the TAF bridge does not split a request
+ * (Microchip eSPI Block v1.5: "The natural internal wrap at 256-byte boundaries is assumed,
+ * and is not compensated for"), so a write must stay inside one page. That also keeps it
+ * inside one 4 KB block.
+ */
+#define ESPI_HC_TAF_PAGE_SIZE		0x100u
+
+static int taf_flash_write(struct espi_hc_context *hc, uint32_t addr, const uint8_t *data,
+			   uint16_t len, uint8_t *tag_used, uint32_t *elapsed_ms)
+{
+	size_t dlen = 0;
+
+	*tag_used = 0;
+	*elapsed_ms = 0;
+
+	/* taf_max_read is only set by espi_hc_ctx_emu_taf_init() */
+	if (!data || hc->taf_max_read == 0u) {
+		return -EINVAL;
+	}
+	if (len == 0u || len > ESPI_HC_TAF_MAX_PAYLOAD) {
+		LOG_ERR("TAF write: len %u not 1..%u", len, ESPI_HC_TAF_MAX_PAYLOAD);
+		return -EINVAL;
+	}
+	if ((addr & (ESPI_HC_TAF_PAGE_SIZE - 1u)) + len > ESPI_HC_TAF_PAGE_SIZE) {
+		LOG_ERR("TAF write 0x%08x len %u crosses a 256-byte page", addr, len);
+		return -EINVAL;
+	}
+
+	return taf_transact(hc, ESPI_CYCLE_FLASH_WRITE, len, addr, data, len,
+			    ESPI_CYCLE_FLASH_CMPL_NODATA, ESPI_HC_TAF_TIMEOUT_MS,
+			    ESPI_HC_TAF_POLL_MS, tag_used, &dlen, elapsed_ms);
+}
+
+int espi_hc_ctx_emu_flash_write(struct espi_hc_context *hc, uint32_t addr, const uint8_t *data,
+				uint16_t len)
+{
+	uint32_t elapsed = 0;
+	uint8_t tag = 0;
+	int ret = 0;
+
+	if (!hc) {
+		return -EINVAL;
+	}
+
+	ret = taf_flash_write(hc, addr, data, len, &tag, &elapsed);
+	if (tag) {
+		LOG_INF("TAF write 0x%08x len %u tag %u -> %d (%u ms)", addr, len, tag, ret,
+			elapsed);
+	} else {
+		LOG_INF("TAF write 0x%08x len %u (no request sent) -> %d", addr, len, ret);
 	}
 
 	return ret;
