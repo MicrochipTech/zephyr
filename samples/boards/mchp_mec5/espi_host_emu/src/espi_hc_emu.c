@@ -2086,16 +2086,20 @@ int espi_hc_ctx_emu_update_t2c_vw(struct espi_hc_context *hc, struct espi_hc_vw 
 		return -EINVAL;
 	}
 
-	for (uint8_t n = 0; n < nvws; n++) {
+	int ret = 0;
+
+	for (uint8_t n = 0; n < nvws; n++, vws++) {
 		tcvw = find_tc_vwire_group(hc, vws->host_index);
 		if (!tcvw) {
-			return -ESRCH;
+			/* not a Target-to-Controller group we track: skip it */
+			ret = -ESRCH;
+			continue;
 		}
 		tcvw->levels = vws->levels;
 		tcvw->valid = vws->valid;
 	}
 
-	return 0;
+	return ret;
 }
 
 int espi_hc_ctx_emu_put_host_index(struct espi_hc_context *hc, uint8_t host_index)
