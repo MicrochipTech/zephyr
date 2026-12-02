@@ -43,11 +43,22 @@ LOG_MODULE_DECLARE(app);
 #define ESPI_CYCLE_FLASH_CMPL_TAF_DATA	0x0fu /* TAFS read completion with data */
 #define ESPI_CYCLE_FLASH_CMPL_UNSUCC	0x0eu /* Unsuccessful Completion (only or last) */
 #define ESPI_CYCLE_FLASH_CMPL_UNSUCC_LAST 0x0cu /* Unsuccessful Completion, last of a split */
+#define ESPI_CYCLE_FLASH_CMPL_NODATA	0x06u /* Successful Completion without data (erase) */
 #define ESPI_CYCLE_FLASH_READ		0x00u /* PUT_FLASH_NP cycle: Flash Read */
+#define ESPI_CYCLE_FLASH_ERASE		0x02u /* PUT_FLASH_NP cycle: Flash Erase */
 #define ESPI_TAF_RSP_DEFER_LEN		4u /* resp, status (2), CRC8 */
 #define ESPI_HC_TAF_WAIT_MAX		64u /* bytes read while waiting for the response code */
-#define ESPI_HC_TAF_POLLS		100u /* GET_STATUS polls, 10 ms apart */
-#define ESPI_HC_TAF_DRAIN_MAX		4u /* stale completions dropped per read */
+/* FLASH_NP_FREE wait (all requests), read completion wait, shortest quiet window */
+#define ESPI_HC_TAF_TIMEOUT_MS		1000u
+#define ESPI_HC_TAF_POLL_MS		10u /* read: GET_STATUS poll interval */
+/* Erase completion wait. Placeholder until the GD25LR512MF 64 KB erase maximum is checked:
+ * typical SPI NOR 64 KB max is 1-2 s; use datasheet max x 2 + 1 s.
+ */
+#define ESPI_HC_TAF_ERASE_TIMEOUT_MS	5000u
+#define ESPI_HC_TAF_ERASE_POLL_MS	50u /* erase: GET_STATUS poll interval */
+/* The quiet window is stored in uint16_t hc->taf_dirty_ms */
+BUILD_ASSERT(ESPI_HC_TAF_ERASE_TIMEOUT_MS <= UINT16_MAX, "taf_dirty_ms is 16 bits");
+#define ESPI_HC_TAF_DRAIN_MAX		4u /* stale completions dropped per request */
 #define ESPI_HC_TAF_MAX_PAYLOAD		64u /* 40h b[10:8] = 001b set by the host */
 #define ESPI_CYCLE_PC_MEM_WR32		0x01u /* Fig. 34 */
 #define ESPI_CYCLE_PC_MEM_RD64_NP	0x02u /* Fig. 36 */
@@ -1842,15 +1853,18 @@ int espi_hc_set_ct_vwire(struct espi_hc_context *hc, uint8_t host_index,
 	return 0;
 }
 
-/* PUT_FLASH_NP for a TAFS read. Frame (9 bytes, matches the RVP capture
+/* PUT_FLASH_NP for TAFS. Frame (9 bytes, matches the RVP capture
  * "PUT_FLASH_NP(SAF) Flash Read(00) tag len addr CRC"):
- *   [0x0A][cycle 0x00][tag[3:0]<<4 | len[11:8]][len[7:0]][addr[31:24]..addr[7:0]][CRC8]
+ *   [0x0A][cycle][tag[3:0]<<4 | len[11:8]][len[7:0]][addr[31:24]..addr[7:0]][CRC8]
+ * For a read, len is the byte count. For an erase, it is the TAFS block size code
+ * (Microchip eSPI Block v1.5 Figure 8-1). A write also carries data after the address; that
+ * is not built here yet.
  * The immediate response is DEFER (Microchip eSPI Block v1.5 sec 8.13). The DEFER response
  * is taken to be: resp, status[7:0], status[15:8], CRC8 over the first three bytes.
  * Verified on the bench 2026-11-16 and 2026-11-23.
  */
-int espi_hc_ctx_emu_put_flash_np_read(struct espi_hc_context *hc, uint32_t addr, uint16_t len,
-				      uint8_t tag, uint16_t *status)
+static int taf_put_flash_np(struct espi_hc_context *hc, uint8_t cycle, uint8_t tag,
+			    uint16_t len_field, uint32_t addr, uint16_t *status)
 {
 	int ret = 0;
 	uint8_t crc8 = 0, rsp_crc8 = 0;
@@ -1858,13 +1872,7 @@ int espi_hc_ctx_emu_put_flash_np_read(struct espi_hc_context *hc, uint32_t addr,
 	size_t n = 0;
 	const size_t max_rsp_len = ESPI_HC_TAF_WAIT_MAX;
 
-	if (!hc || !status || len == 0u || len > ESPI_HC_TAF_MAX_PAYLOAD || tag > 0x0fu) {
-		return -EINVAL;
-	}
-
-	/* A read must not cross a 4 KB boundary (TAFS rule) */
-	if ((addr & 0xfffu) + len > 0x1000u) {
-		LOG_ERR("TAFS read 0x%08x len %u crosses a 4 KB boundary", addr, len);
+	if (!hc || !status || tag > 0x0fu || len_field > 0x0fffu) {
 		return -EINVAL;
 	}
 
@@ -1875,9 +1883,9 @@ int espi_hc_ctx_emu_put_flash_np_read(struct espi_hc_context *hc, uint32_t addr,
 	memset(ersp, 0, sizeof(struct espi_resp_pkt));
 
 	emsg->buf[0] = ESPI_OPCODE_PUT_FLASH_NP;
-	emsg->buf[1] = ESPI_CYCLE_FLASH_READ;
-	emsg->buf[2] = (uint8_t)((tag << 4) | ((len >> 8) & 0x0fu));
-	emsg->buf[3] = (uint8_t)(len & 0xffu);
+	emsg->buf[1] = cycle;
+	emsg->buf[2] = (uint8_t)((tag << 4) | ((len_field >> 8) & 0x0fu));
+	emsg->buf[3] = (uint8_t)(len_field & 0xffu);
 	emsg->buf[4] = (uint8_t)(addr >> 24);
 	emsg->buf[5] = (uint8_t)(addr >> 16);
 	emsg->buf[6] = (uint8_t)(addr >> 8);
@@ -1925,24 +1933,43 @@ int espi_hc_ctx_emu_put_flash_np_read(struct espi_hc_context *hc, uint32_t addr,
 	return 0;
 }
 
+int espi_hc_ctx_emu_put_flash_np_read(struct espi_hc_context *hc, uint32_t addr, uint16_t len,
+				      uint8_t tag, uint16_t *status)
+{
+	if (!hc || !status || len == 0u || len > ESPI_HC_TAF_MAX_PAYLOAD || tag > 0x0fu) {
+		return -EINVAL;
+	}
+
+	/* A read must not cross a 4 KB boundary (TAFS rule) */
+	if ((addr & 0xfffu) + len > 0x1000u) {
+		LOG_ERR("TAFS read 0x%08x len %u crosses a 4 KB boundary", addr, len);
+		return -EINVAL;
+	}
+
+	return taf_put_flash_np(hc, ESPI_CYCLE_FLASH_READ, tag, len, addr, status);
+}
+
 /* GET_FLASH_C (0x0B). Successful TAFS read completion is cycle 0x0F, then tag/len (2 bytes),
- * data, status (2 bytes) and CRC8. An Unsuccessful Completion (cycle 0x0E, or 0x0C as the last
- * packet of a split) has tag/len, status and CRC8 but no data: *tag is set, *datalen is 0
- * and the return is -ENODATA. The status is stored in hc->pkt_status. Same transfer pattern
- * as the other GET_* helpers in this file.
+ * data, status (2 bytes) and CRC8. A Successful Completion without data (cycle 0x06, erase)
+ * has tag/len, status and CRC8: *datalen is 0 and the return is 0. An Unsuccessful
+ * Completion (cycle 0x0E, or 0x0C as the last packet of a split) has the same layout: *tag is
+ * set, *datalen is 0 and the return is -ENODATA. The completion cycle is stored in
+ * hc->taf_cmpl_cycle and the status in hc->pkt_status. Same transfer pattern as the other
+ * GET_* helpers in this file.
  */
 int espi_hc_ctx_emu_get_flash_c(struct espi_hc_context *hc, uint8_t *tag, uint8_t *rspbuf,
 				size_t rspbuf_sz, size_t *datalen)
 {
 	int ret = 0;
 	uint8_t rsp_code = 0, resp_code = 0, crc8 = 0, rsp_crc8 = 0;
-	uint16_t data_len = 0;
+	uint16_t data_len = 0, len_field = 0;
 	uint32_t nwait = 0;
-	bool unsucc = false;
+	bool unsucc = false, nodata = false;
 
 	if (!hc || !tag || !rspbuf || !datalen || rspbuf_sz < 5u) {
 		return -EINVAL;
 	}
+	hc->taf_cmpl_cycle = 0;
 
 	struct espi_msg_pkt *emsg = &hc->emsg;
 	struct espi_resp_pkt *ersp = &hc->ersp;
@@ -2011,11 +2038,14 @@ int espi_hc_ctx_emu_get_flash_c(struct espi_hc_context *hc, uint8_t *tag, uint8_
 		return ret;
 	}
 	resp_code = ersp->buf[1];
+	hc->taf_cmpl_cycle = resp_code;
 	if (resp_code == ESPI_CYCLE_FLASH_CMPL_UNSUCC ||
 	    resp_code == ESPI_CYCLE_FLASH_CMPL_UNSUCC_LAST) {
 		unsucc = true;
+	} else if (resp_code == ESPI_CYCLE_FLASH_CMPL_NODATA) {
+		nodata = true;
 	} else if (resp_code != ESPI_CYCLE_FLASH_CMPL_TAF_DATA) {
-		LOG_ERR("GET_FLASH_C completion 0x%02x, expected 0x0F", resp_code);
+		LOG_ERR("GET_FLASH_C completion 0x%02x, expected 0x0F or 0x06", resp_code);
 		espi_hc_close();
 		return -EIO;
 	}
@@ -2026,8 +2056,15 @@ int espi_hc_ctx_emu_get_flash_c(struct espi_hc_context *hc, uint8_t *tag, uint8_
 		return ret;
 	}
 
-	/* An Unsuccessful Completion carries no data: status (2 bytes) and CRC8 follow */
-	data_len = unsucc ? 0u : ((((uint16_t)rspbuf[0] & 0x0fu) << 8) | rspbuf[1]);
+	/* Completions 0x06 and 0x0E/0x0C carry no data: status (2 bytes) and CRC8 follow. Their
+	 * length field must be ignored by the receiver (eSPI base spec 5.1.3), so it never sets
+	 * how many bytes are read.
+	 */
+	len_field = (((uint16_t)rspbuf[0] & 0x0fu) << 8) | rspbuf[1];
+	data_len = (unsucc || nodata) ? 0u : len_field;
+	if (nodata && len_field) {
+		LOG_WRN("GET_FLASH_C: completion 0x06 with length field %u (ignored)", len_field);
+	}
 	/* header (2) + data + status (2) + CRC8 (1) */
 	if (5u + (size_t)data_len > rspbuf_sz) {
 		LOG_ERR("GET_FLASH_C: %u data bytes, buffer %u", data_len, (unsigned int)rspbuf_sz);
@@ -2076,17 +2113,17 @@ int espi_hc_ctx_emu_get_flash_c(struct espi_hc_context *hc, uint8_t *tag, uint8_
 	return 0;
 }
 
-/* ---- TAFS general read ---- */
+/* ---- TAFS general read and erase ---- */
 
 /* GET_FLASH_C completion buffer: header (2 bytes), data (up to 64), status (2 bytes), CRC8.
- * One buffer for the single host context; the read path is single-threaded.
+ * One buffer for the single host context; the request path is single-threaded.
  */
 static uint8_t taf_cbuf[5u + ESPI_HC_TAF_MAX_PAYLOAD];
 
 /* Tags 2 and 3 map to Master 1, Host CPU/BIOS (Microchip TAFS v1.5 Table 7-7), the tags the
  * Intel RVP host uses for most reads. Alternating between them tells a completion left over
  * from the previous request apart from the current one; older leftovers are handled by the
- * quiet-window drain after a failed read (taf_drain_quiet). This is the only tag source for
+ * quiet-window drain after a failed request (taf_drain_quiet). This is the only tag source for
  * TAFS requests.
  */
 static uint8_t espi_hc_taf_next_tag(struct espi_hc_context *hc)
@@ -2097,20 +2134,22 @@ static uint8_t espi_hc_taf_next_tag(struct espi_hc_context *hc)
 
 /* Wait until eSPI status bit bitpos is set. status is the last status already known (from a
  * DEFER response or an earlier GET_STATUS); it is checked before polling. Polls GET_STATUS
- * every 10 ms, at most ESPI_HC_TAF_POLLS times. On success hc->pkt_status holds the status.
+ * every poll_ms until timeout_ms has passed. On success hc->pkt_status holds the status.
  */
-static int taf_wait_status(struct espi_hc_context *hc, unsigned int bitpos, uint16_t status)
+static int taf_wait_status(struct espi_hc_context *hc, unsigned int bitpos, uint16_t status,
+			   uint32_t timeout_ms, uint32_t poll_ms)
 {
+	uint32_t start = k_uptime_get_32();
 	uint32_t polls = 0;
 	int ret = 0;
 
 	while (!(status & BIT(bitpos))) {
-		if (polls >= ESPI_HC_TAF_POLLS) {
-			LOG_ERR("TAF: status bit %u not set after %u polls (status 0x%04x)", bitpos,
-				polls, status);
+		if ((k_uptime_get_32() - start) >= timeout_ms) {
+			LOG_ERR("TAF: status bit %u not set after %u ms, %u polls (status 0x%04x)",
+				bitpos, timeout_ms, polls, status);
 			return -ETIMEDOUT;
 		}
-		k_sleep(K_MSEC(10));
+		k_sleep(K_MSEC(poll_ms));
 		ret = espi_hc_ctx_get_status(hc);
 		if (ret) {
 			return ret;
@@ -2130,20 +2169,26 @@ static void taf_drop_completion(struct espi_hc_context *hc)
 	size_t dlen = 0;
 	int ret = espi_hc_ctx_emu_get_flash_c(hc, &rtag, taf_cbuf, sizeof(taf_cbuf), &dlen);
 
-	LOG_WRN("TAF: dropped stale completion before new request: tag %u, len %u, rc %d", rtag,
-		(unsigned int)dlen, ret);
+	LOG_WRN("TAF: dropped stale completion before new request: tag %u, cycle 0x%02x, "
+		"len %u, rc %d", rtag, hc->taf_cmpl_cycle, (unsigned int)dlen, ret);
 }
 
-/* After a read that failed once its request was sent, completions for that request (or an
- * earlier one) may still arrive, with a tag the next request may reuse. Drop completions until
- * FLASH_C_AVAIL stays clear for one full window of ESPI_HC_TAF_POLLS x 10 ms.
+/* After a request that failed once it was sent, its completion (or an earlier one) may still
+ * arrive, with a tag the next request may reuse. The tag-mismatch drop in taf_transact()
+ * already handles the previous request (other tag); this window covers a same-tag leftover
+ * from two requests back. Drop completions until FLASH_C_AVAIL stays clear for window_ms.
+ * The window is the failed request's own completion timeout (at least 1 s), so the time
+ * since that request is at least one timeout, or two when the request timed out.
  */
-static int taf_drain_quiet(struct espi_hc_context *hc)
+static int taf_drain_quiet(struct espi_hc_context *hc, uint32_t window_ms)
 {
-	uint32_t quiet = 0, ndrop = 0;
+	uint32_t poll_ms = (window_ms > ESPI_HC_TAF_TIMEOUT_MS) ? ESPI_HC_TAF_ERASE_POLL_MS
+								 : ESPI_HC_TAF_POLL_MS;
+	uint32_t quiet_start = k_uptime_get_32();
+	uint32_t ndrop = 0;
 	int ret = 0;
 
-	while (quiet < ESPI_HC_TAF_POLLS) {
+	while ((k_uptime_get_32() - quiet_start) < window_ms) {
 		ret = espi_hc_ctx_get_status(hc);
 		if (ret) {
 			return ret;
@@ -2155,14 +2200,14 @@ static int taf_drain_quiet(struct espi_hc_context *hc)
 			}
 			taf_drop_completion(hc);
 			ndrop++;
-			quiet = 0;
+			quiet_start = k_uptime_get_32();
 			continue;
 		}
-		quiet++;
-		k_sleep(K_MSEC(10));
+		k_sleep(K_MSEC(poll_ms));
 	}
 
-	LOG_INF("TAF: link quiet after failed read, %u stale completion(s) dropped", ndrop);
+	LOG_INF("TAF: link quiet for %u ms after failed request, %u stale completion(s) dropped",
+		window_ms, ndrop);
 	return 0;
 }
 
@@ -2216,27 +2261,36 @@ int espi_hc_ctx_emu_taf_init(struct espi_hc_context *hc)
 	return 0;
 }
 
-static int taf_flash_read(struct espi_hc_context *hc, uint32_t addr, uint16_t len, uint8_t *buf,
-			  size_t buf_sz, uint8_t *tag_used)
+/* One TAFS request, one outstanding: drain after an earlier failure, drop stale completions,
+ * wait FLASH_NP_FREE, send PUT_FLASH_NP with the next tag, wait FLASH_C_AVAIL up to
+ * timeout_ms, then fetch the completion with this tag (others are dropped).
+ * *tag_used is set once a tag is taken (0 = no request sent). On 0, the completion cycle was
+ * want_cycle, *dlen is its data length and the data is in taf_cbuf[2..]. *elapsed_ms is the
+ * time from just before the request to fetching its own completion (0 if not reached).
+ * The dirty window (hc->taf_dirty_ms) is set before the request is sent and cleared once this
+ * request's own completion has been fetched, whatever it was (0x0F, 0x06, 0x0E/0x0C or an
+ * unexpected cycle): it is consumed, so nothing is left to drain.
+ */
+static int taf_transact(struct espi_hc_context *hc, uint8_t cycle, uint16_t len_field,
+			uint32_t addr, uint8_t want_cycle, uint32_t timeout_ms, uint32_t poll_ms,
+			uint8_t *tag_used, size_t *dlen, uint32_t *elapsed_ms)
 {
 	uint16_t status = 0;
-	uint32_t ndrop = 0;
+	uint32_t ndrop = 0, t0 = 0;
 	uint8_t tag = 0, rtag = 0;
-	size_t dlen = 0;
 	int ret = 0;
 
-	if (!buf || hc->taf_max_read == 0u || len == 0u || len > hc->taf_max_read ||
-	    buf_sz < len || ((addr & 0xfffu) + len > 0x1000u)) {
-		return -EINVAL;
-	}
+	*tag_used = 0;
+	*dlen = 0;
+	*elapsed_ms = 0;
 
-	/* After a failed read, wait for the link to go quiet before using a tag again */
-	if (hc->taf_dirty) {
-		ret = taf_drain_quiet(hc);
+	/* After a failed request, wait for the link to go quiet before using a tag again */
+	if (hc->taf_dirty_ms) {
+		ret = taf_drain_quiet(hc, hc->taf_dirty_ms);
 		if (ret) {
 			return ret;
 		}
-		hc->taf_dirty = 0;
+		hc->taf_dirty_ms = 0;
 	}
 
 	/* Drop completions left over from an earlier request */
@@ -2258,7 +2312,8 @@ static int taf_flash_read(struct espi_hc_context *hc, uint32_t addr, uint16_t le
 	}
 
 	/* The target must have room for a flash request */
-	ret = taf_wait_status(hc, ESPI_STATUS_FC_NP_FREE_POS, hc->pkt_status);
+	ret = taf_wait_status(hc, ESPI_STATUS_FC_NP_FREE_POS, hc->pkt_status,
+			      ESPI_HC_TAF_TIMEOUT_MS, ESPI_HC_TAF_POLL_MS);
 	if (ret) {
 		return ret;
 	}
@@ -2266,57 +2321,86 @@ static int taf_flash_read(struct espi_hc_context *hc, uint32_t addr, uint16_t le
 	tag = espi_hc_taf_next_tag(hc);
 	*tag_used = tag;
 
-	/* From here a completion for this tag may still arrive if the read fails: the flag is
-	 * cleared only when this request's completion has been fetched.
-	 */
-	hc->taf_dirty = 1u;
-	ret = espi_hc_ctx_emu_put_flash_np_read(hc, addr, len, tag, &status);
+	/* From here a completion for this tag may still arrive if the request fails */
+	hc->taf_dirty_ms = (uint16_t)MAX(timeout_ms, ESPI_HC_TAF_TIMEOUT_MS);
+	t0 = k_uptime_get_32();
+	ret = taf_put_flash_np(hc, cycle, tag, len_field, addr, &status);
 	if (ret) {
 		return ret;
 	}
 
-	ret = taf_wait_status(hc, ESPI_STATUS_FC_AVAIL_POS, status);
+	ret = taf_wait_status(hc, ESPI_STATUS_FC_AVAIL_POS, status, timeout_ms, poll_ms);
 	if (ret) {
 		return ret;
 	}
 
 	/* Fetch the completion; drop any with another tag (stale) */
 	for (;;) {
-		ret = espi_hc_ctx_emu_get_flash_c(hc, &rtag, taf_cbuf, sizeof(taf_cbuf), &dlen);
+		ret = espi_hc_ctx_emu_get_flash_c(hc, &rtag, taf_cbuf, sizeof(taf_cbuf), dlen);
 		if (ret && ret != -ENODATA) {
 			return (ret == -ENOMEM) ? -EIO : ret;
 		}
 		if (rtag == tag) {
 			break;
 		}
-		LOG_WRN("TAF: dropped stale completion: tag %u (current %u), len %u, rc %d", rtag,
-			tag, (unsigned int)dlen, ret);
+		LOG_WRN("TAF: dropped stale completion: tag %u (current %u), cycle 0x%02x, len %u, "
+			"rc %d", rtag, tag, hc->taf_cmpl_cycle, (unsigned int)*dlen, ret);
 		if (++ndrop > ESPI_HC_TAF_DRAIN_MAX) {
 			return -EIO;
 		}
-		ret = taf_wait_status(hc, ESPI_STATUS_FC_AVAIL_POS, hc->pkt_status);
+		ret = taf_wait_status(hc, ESPI_STATUS_FC_AVAIL_POS, hc->pkt_status, timeout_ms,
+				      poll_ms);
 		if (ret) {
 			return ret;
 		}
 	}
 
+	/* This request's completion has been fetched */
+	*elapsed_ms = k_uptime_get_32() - t0;
+	hc->taf_dirty_ms = 0;
+
 	if (ret == -ENODATA) {
-		hc->taf_dirty = 0;
 		return -ENODATA;
 	}
-	if (dlen != len) {
-		LOG_ERR("TAF: completion length %u, requested %u", (unsigned int)dlen, len);
+	if (hc->taf_cmpl_cycle != want_cycle) {
+		LOG_ERR("TAF: completion cycle 0x%02x for tag %u, expected 0x%02x",
+			hc->taf_cmpl_cycle, tag, want_cycle);
 		return -EIO;
 	}
-
-	memcpy(buf, &taf_cbuf[2], len);
-	hc->taf_dirty = 0;
 
 	if (hc->pkt_status & BIT(ESPI_STATUS_FC_AVAIL_POS)) {
 		LOG_WRN("TAF: another completion pending after tag %u (status 0x%04x)", tag,
 			hc->pkt_status);
 	}
 
+	return 0;
+}
+
+static int taf_flash_read(struct espi_hc_context *hc, uint32_t addr, uint16_t len, uint8_t *buf,
+			  size_t buf_sz, uint8_t *tag_used)
+{
+	uint32_t elapsed = 0;
+	size_t dlen = 0;
+	int ret = 0;
+
+	*tag_used = 0;
+	if (!buf || hc->taf_max_read == 0u || len == 0u || len > hc->taf_max_read ||
+	    buf_sz < len || ((addr & 0xfffu) + len > 0x1000u)) {
+		return -EINVAL;
+	}
+
+	ret = taf_transact(hc, ESPI_CYCLE_FLASH_READ, len, addr, ESPI_CYCLE_FLASH_CMPL_TAF_DATA,
+			   ESPI_HC_TAF_TIMEOUT_MS, ESPI_HC_TAF_POLL_MS, tag_used, &dlen, &elapsed);
+	if (ret) {
+		return ret;
+	}
+
+	if (dlen != len) {
+		LOG_ERR("TAF: completion length %u, requested %u", (unsigned int)dlen, len);
+		return -EIO;
+	}
+
+	memcpy(buf, &taf_cbuf[2], len);
 	return 0;
 }
 
@@ -2335,6 +2419,75 @@ int espi_hc_ctx_emu_flash_read(struct espi_hc_context *hc, uint32_t addr, uint16
 		LOG_INF("TAF read 0x%08x len %u tag %u -> %d", addr, len, tag, ret);
 	} else {
 		LOG_INF("TAF read 0x%08x len %u (no request sent) -> %d", addr, len, ret);
+	}
+
+	return ret;
+}
+
+/* TAFS erase block sizes: length-field code (Microchip eSPI Block v1.5 Figure 8-1; differs from
+ * the CAFS code in 40h b[4:2]) and the 44h bit that declares the size (v1.5 Table 8-8).
+ */
+static const struct {
+	uint32_t size;
+	uint8_t code;
+	uint8_t cap_bit;
+} taf_erase_sizes[] = {
+	{ 0x1000u, 0u, 10u },	/* 4 KB */
+	{ 0x8000u, 1u, 13u },	/* 32 KB */
+	{ 0x10000u, 2u, 14u },	/* 64 KB */
+};
+
+static int taf_flash_erase(struct espi_hc_context *hc, uint32_t addr, uint32_t size,
+			   uint8_t *tag_used, uint32_t *elapsed_ms)
+{
+	size_t i = 0, dlen = 0;
+
+	*tag_used = 0;
+	*elapsed_ms = 0;
+
+	/* 44h (fc2_cap_cfg) is only valid after espi_hc_ctx_emu_taf_init() */
+	if (hc->taf_max_read == 0u) {
+		return -EINVAL;
+	}
+	for (i = 0; i < ARRAY_SIZE(taf_erase_sizes); i++) {
+		if (taf_erase_sizes[i].size == size) {
+			break;
+		}
+	}
+	if (i == ARRAY_SIZE(taf_erase_sizes)) {
+		LOG_ERR("TAF erase: size %u not 4K/32K/64K", size);
+		return -EINVAL;
+	}
+	if (addr & (size - 1u)) {
+		LOG_ERR("TAF erase: 0x%08x not aligned to %u", addr, size);
+		return -EINVAL;
+	}
+	if (!(hc->fc2_cap_cfg & BIT(taf_erase_sizes[i].cap_bit))) {
+		LOG_ERR("TAF erase: size %u not declared in 44h (0x%08x)", size, hc->fc2_cap_cfg);
+		return -ENOTSUP;
+	}
+
+	return taf_transact(hc, ESPI_CYCLE_FLASH_ERASE, taf_erase_sizes[i].code, addr,
+			    ESPI_CYCLE_FLASH_CMPL_NODATA, ESPI_HC_TAF_ERASE_TIMEOUT_MS,
+			    ESPI_HC_TAF_ERASE_POLL_MS, tag_used, &dlen, elapsed_ms);
+}
+
+int espi_hc_ctx_emu_flash_erase(struct espi_hc_context *hc, uint32_t addr, uint32_t size)
+{
+	uint32_t elapsed = 0;
+	uint8_t tag = 0;
+	int ret = 0;
+
+	if (!hc) {
+		return -EINVAL;
+	}
+
+	ret = taf_flash_erase(hc, addr, size, &tag, &elapsed);
+	if (tag) {
+		LOG_INF("TAF erase 0x%08x size %uK tag %u -> %d (%u ms)", addr, size / 1024u, tag,
+			ret, elapsed);
+	} else {
+		LOG_INF("TAF erase 0x%08x size %u (no request sent) -> %d", addr, size, ret);
 	}
 
 	return ret;

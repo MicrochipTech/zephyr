@@ -348,6 +348,269 @@ static void app_taf_ext_tests(struct espi_hc_context *hc)
 }
 #endif /* APP_TAF_EXTENDED_TESTS */
 
+/* Bench tests of the TAF erase (APP_TAF_ERASE_TESTS, off by default: the default image never
+ * erases). They erase only at or above 0x200000 (APP_TAF_ERASE_MIN). Before the run the
+ * target shell writes a marker (00 11 22 33 44 55 66) at each check point; see
+ * specs/TAF-erase-spec.md. With the MECC IO3 fault bits 7 and 3 may read as 1, so markers
+ * avoid bytes that would read as ff.
+ * A test passes when every check point read non-ff data before the erase, the points inside
+ * the block read all ff after it and the points just past the block are unchanged. The
+ * points past the 4K mark of the 32K and 64K blocks show the TAFS size code was decoded.
+ * MECC (2026-11-25): address bits 15 and 19 are ignored (0x10000, 0x18000 and 0x90000 read
+ * the same; IO3 stuck high in the quad address phase is suspected, which would also force
+ * bits 3, 7, 11 and 23). Check points only differ in other bits, so on this target a 32K
+ * erase cannot be told from a 64K one (that needs bit 15).
+ * Before the tests the host reads the start of the target image (0x0..0x1f000) and checks
+ * it again afterwards, and stops if 0x200000 reads the same as 0x0 (address aliasing).
+ * APP_TAF_ERASE_OUT_OF_RANGE adds E5 (erase past the 64 MB part), which runs last.
+ * Build: -DEXTRA_CFLAGS="-DAPP_TAF_ERASE_TESTS=1 -DAPP_TAF_ERASE_OUT_OF_RANGE=1".
+ */
+#ifndef APP_TAF_ERASE_TESTS
+#define APP_TAF_ERASE_TESTS		0
+#endif
+#ifndef APP_TAF_ERASE_OUT_OF_RANGE
+#define APP_TAF_ERASE_OUT_OF_RANGE	0
+#endif
+
+#if APP_TAF_ERASE_TESTS
+#define APP_TAF_ERASE_MIN	0x200000u /* test helper refuses erases below this */
+#define APP_TAF_CHK_LEN		16u	  /* bytes read at each check point */
+#define APP_TAF_CHK_MAX		4u
+
+struct app_taf_erase_case {
+	const char *name;
+	uint32_t addr;
+	uint32_t size;
+	uint32_t gone[APP_TAF_CHK_MAX]; /* must read all ff after the erase; 0 = unused */
+	uint32_t keep[APP_TAF_CHK_MAX]; /* must be unchanged; 0 = unused */
+};
+
+static const struct app_taf_erase_case taf_erase_cases[] = {
+	{"E1 4K 0x200000", 0x200000u, 0x1000u, {0x200000u, 0x200400u}, {0x201000u}},
+	{"E2 32K 0x220000", 0x220000u, 0x8000u, {0x220000u, 0x224000u, 0x226000u}, {0x230000u}},
+	{"E3 64K 0x240000", 0x240000u, 0x10000u, {0x240000u, 0x244000u, 0x246000u},
+	 {0x250000u}},
+};
+
+/* Image snapshot points. On the MECC (bit 15 ignored) 0x8000 reads as 0x0 and 0x1f000 as
+ * 0x17000, so there only three places are covered. Kept as benched on 2026-11-25.
+ */
+static const uint32_t taf_image_chk[APP_TAF_CHK_MAX] = {0x0u, 0x8000u, 0x10000u, 0x1f000u};
+static uint8_t taf_image_before[APP_TAF_CHK_MAX][APP_TAF_CHK_LEN];
+static uint8_t taf_keep_before[APP_TAF_CHK_MAX][APP_TAF_CHK_LEN];
+
+static bool app_taf_all_ff(const uint8_t *data, size_t len)
+{
+	size_t i = 0;
+
+	for (i = 0; i < len; i++) {
+		if (data[i] != 0xffu) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* Read APP_TAF_CHK_LEN bytes at addr into dst and log them */
+static int app_taf_chk_read(struct espi_hc_context *hc, const char *what, uint32_t addr,
+			    uint8_t *dst)
+{
+	int ret = espi_hc_ctx_emu_flash_read(hc, addr, APP_TAF_CHK_LEN, dst, APP_TAF_CHK_LEN);
+
+	if (ret) {
+		LOG_ERR("TAF %s 0x%08x: read failed (%d)", what, addr, ret);
+		return ret;
+	}
+	app_taf_hex(dst, APP_TAF_CHK_LEN);
+	LOG_INF("TAF %s 0x%08x: %s", what, addr, taf_hex);
+	return 0;
+}
+
+/* Erase through the guard (protects the target image): refuse an address below
+ * APP_TAF_ERASE_MIN, or one that would land below it on a target that drops the high address
+ * bits and wraps at 4..64 MB. A wrap at 2 MB or less is caught by the alias check.
+ */
+static int app_taf_erase(struct espi_hc_context *hc, uint32_t addr, uint32_t size)
+{
+	unsigned int k = 0;
+
+	for (k = 22u; k <= 26u; k++) {
+		if ((addr & BIT_MASK(k)) < APP_TAF_ERASE_MIN) {
+			LOG_ERR("TAF erase 0x%08x refused by test guard (< 0x%08x, or wraps there)",
+				addr, APP_TAF_ERASE_MIN);
+			return -EPERM;
+		}
+	}
+	return espi_hc_ctx_emu_flash_erase(hc, addr, size);
+}
+
+static bool app_taf_erase_case_run(struct espi_hc_context *hc,
+				   const struct app_taf_erase_case *tc)
+{
+	uint8_t buf[APP_TAF_CHK_LEN];
+	bool ok = true;
+	size_t i = 0;
+	int ret = 0;
+
+	/* Before: every check point must hold non-ff data, or the test proves nothing */
+	for (i = 0; i < APP_TAF_CHK_MAX && tc->gone[i]; i++) {
+		if (app_taf_chk_read(hc, "before (in block)", tc->gone[i], buf)) {
+			return false;
+		}
+		if (app_taf_all_ff(buf, sizeof(buf))) {
+			LOG_ERR("TAF %s: INCONCLUSIVE, 0x%08x already ff (marker missing)",
+				tc->name, tc->gone[i]);
+			return false;
+		}
+	}
+	for (i = 0; i < APP_TAF_CHK_MAX && tc->keep[i]; i++) {
+		if (app_taf_chk_read(hc, "before (past block)", tc->keep[i], taf_keep_before[i])) {
+			return false;
+		}
+		if (app_taf_all_ff(taf_keep_before[i], APP_TAF_CHK_LEN)) {
+			LOG_ERR("TAF %s: INCONCLUSIVE, 0x%08x already ff (marker missing)",
+				tc->name, tc->keep[i]);
+			return false;
+		}
+	}
+
+	ret = app_taf_erase(hc, tc->addr, tc->size);
+	if (ret) {
+		LOG_ERR("TAF %s: FAIL rc=%d want=0", tc->name, ret);
+		return false;
+	}
+
+	for (i = 0; i < APP_TAF_CHK_MAX && tc->gone[i]; i++) {
+		if (app_taf_chk_read(hc, "after (in block)", tc->gone[i], buf)) {
+			return false;
+		}
+		if (!app_taf_all_ff(buf, sizeof(buf))) {
+			LOG_ERR("TAF %s: FAIL 0x%08x not erased", tc->name, tc->gone[i]);
+			ok = false;
+		}
+	}
+	for (i = 0; i < APP_TAF_CHK_MAX && tc->keep[i]; i++) {
+		if (app_taf_chk_read(hc, "after (past block)", tc->keep[i], buf)) {
+			return false;
+		}
+		if (memcmp(buf, taf_keep_before[i], sizeof(buf))) {
+			LOG_ERR("TAF %s: FAIL 0x%08x changed (erase too large)", tc->name,
+				tc->keep[i]);
+			ok = false;
+		}
+	}
+
+	LOG_INF("TAF %s: %s rc=%d", tc->name, ok ? "PASS" : "FAIL", ret);
+	return ok;
+}
+
+/* E4: bad arguments are rejected before any request (no tag used) */
+static bool app_taf_e4(struct espi_hc_context *hc)
+{
+	static const struct {
+		const char *name;
+		uint32_t addr;
+		uint32_t size;
+	} bad[] = {
+		{"E4a 0x200800 4K (not aligned)", 0x200800u, 0x1000u},
+		{"E4b 0x200000 size 8192", 0x200000u, 0x2000u},
+		{"E4c 0x200000 size 0", 0x200000u, 0u},
+	};
+	uint8_t tag_before = 0;
+	bool ok = true;
+	size_t i = 0;
+	int ret = 0;
+
+	for (i = 0; i < ARRAY_SIZE(bad); i++) {
+		tag_before = hc->taf_tag;
+		ret = app_taf_erase(hc, bad[i].addr, bad[i].size);
+		if (ret != -EINVAL || hc->taf_tag != tag_before) {
+			LOG_ERR("TAF %s: FAIL rc=%d want=%d, tag %u -> %u", bad[i].name, ret,
+				-EINVAL, tag_before, hc->taf_tag);
+			ok = false;
+		} else {
+			LOG_INF("TAF %s: PASS rc=%d", bad[i].name, ret);
+		}
+	}
+	return ok;
+}
+
+static void app_taf_erase_tests(struct espi_hc_context *hc)
+{
+	uint8_t buf[APP_TAF_CHK_LEN];
+	uint32_t npass = 0, ntotal = 0;
+	bool image_ok = true;
+	size_t i = 0;
+	int ret = 0;
+
+	LOG_INF("TAF erase tests");
+
+	/* Image snapshot, and stop if the test area aliases the image (address corruption) */
+	for (i = 0; i < APP_TAF_CHK_MAX; i++) {
+		if (app_taf_chk_read(hc, "image before", taf_image_chk[i], taf_image_before[i])) {
+			LOG_ERR("TAF erase tests: STOPPED, image read failed");
+			return;
+		}
+	}
+	if (app_taf_chk_read(hc, "alias check", APP_TAF_ERASE_MIN, buf)) {
+		LOG_ERR("TAF erase tests: STOPPED, read failed");
+		return;
+	}
+	if (!memcmp(buf, taf_image_before[0], sizeof(buf))) {
+		LOG_ERR("TAF erase tests: STOPPED, 0x%08x reads the same as 0x0 (aliasing?)",
+			APP_TAF_ERASE_MIN);
+		return;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(taf_erase_cases); i++) {
+		ntotal++;
+		npass += app_taf_erase_case_run(hc, &taf_erase_cases[i]) ? 1u : 0u;
+	}
+	ntotal++;
+	npass += app_taf_e4(hc) ? 1u : 0u;
+
+	/* E6: the first read test still passes (0x70000 untouched) */
+	ntotal++;
+	ret = app_taf_read_test(hc);
+	LOG_INF("TAF E6 read test after erases: %s rc=%d", ret ? "FAIL" : "PASS", ret);
+	npass += ret ? 0u : 1u;
+
+#if APP_TAF_ERASE_OUT_OF_RANGE
+	{
+		/* E5: past the 64 MB part. Recorded, not judged. 0x04201000 aliases 0x201000 (the
+		 * E1 neighbour marker) if the target drops the high address bits, so a wrap hits
+		 * test data, not the image.
+		 */
+		uint8_t before[APP_TAF_CHK_LEN];
+
+		if (!app_taf_chk_read(hc, "E5 alias before", 0x201000u, before)) {
+			ret = app_taf_erase(hc, 0x04201000u, 0x1000u);
+			LOG_INF("TAF E5 out of range 0x04201000 4K: RECORD rc=%d", ret);
+			if (!app_taf_chk_read(hc, "E5 alias after", 0x201000u, buf)) {
+				LOG_INF("TAF E5: 0x201000 %s", memcmp(buf, before, sizeof(buf)) ?
+					"CHANGED (address wrapped)" : "unchanged");
+			}
+		}
+	}
+#endif
+
+	/* Image unchanged */
+	for (i = 0; i < APP_TAF_CHK_MAX; i++) {
+		if (app_taf_chk_read(hc, "image after", taf_image_chk[i], buf) ||
+		    memcmp(buf, taf_image_before[i], sizeof(buf))) {
+			LOG_ERR("TAF image check 0x%08x: FAIL (changed or unreadable)",
+				taf_image_chk[i]);
+			image_ok = false;
+		}
+	}
+	ntotal++;
+	npass += image_ok ? 1u : 0u;
+	LOG_INF("TAF image check: %s", image_ok ? "PASS" : "FAIL");
+
+	LOG_INF("TAF erase: %u/%u PASS", npass, ntotal);
+}
+#endif /* APP_TAF_ERASE_TESTS */
+
 int main(void)
 {
 	int ret = 0;
@@ -728,6 +991,9 @@ int main(void)
 			}
 #if APP_TAF_EXTENDED_TESTS
 			app_taf_ext_tests(&hc);
+#endif
+#if APP_TAF_ERASE_TESTS
+			app_taf_erase_tests(&hc);
 #endif
 		}
 	}

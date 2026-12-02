@@ -112,7 +112,11 @@ struct espi_hc_context {
 	uint16_t pkt_status;
 	uint8_t taf_max_read; /* TAFS max read bytes from 44h, 0 = not set up */
 	uint8_t taf_tag; /* last TAFS request tag */
-	uint8_t taf_dirty; /* a sent TAFS request was not completed; drain before reuse */
+	/* Quiet window (ms) to wait before the next TAFS request because a sent request was not
+	 * completed; 0 = clean
+	 */
+	uint16_t taf_dirty_ms;
+	uint8_t taf_cmpl_cycle; /* cycle of the last TAFS completion fetched */
 	uint8_t vwg_cnt_max;
 	uint8_t vwg_cnt;
 	struct espi_hc_vw c2t_vw[ESPI_MAX_CT_VW_GROUPS];
@@ -160,8 +164,9 @@ int espi_hc_ctx_emu_get_vws2(struct espi_hc_context *hc, struct espi_hc_vw *vws,
 int espi_hc_ctx_emu_put_flash_np_read(struct espi_hc_context *hc, uint32_t addr, uint16_t len,
 				      uint8_t tag, uint16_t *status);
 
-/* GET_FLASH_C (0x0B): fetch a TAFS read completion (0x0F, or 0x0E/0x0C unsuccessful).
- * An Unsuccessful Completion (cycle 0x0E or 0x0C) returns -ENODATA with *tag set and
+/* GET_FLASH_C (0x0B): fetch a TAFS completion: read data (0x0F), success without data
+ * (0x06, erase; returns 0 with *datalen 0) or unsuccessful (0x0E/0x0C). The cycle is stored
+ * in hc->taf_cmpl_cycle. An Unsuccessful Completion returns -ENODATA with *tag set and
  * *datalen 0. On success, rspbuf holds tag/len header (2 bytes), data (len bytes),
  * status (2 bytes) and CRC8, so rspbuf_sz must be at least 5 + len. *tag is the completion
  * tag, *datalen the data length, and hc->pkt_status the status from the completion. With
@@ -179,8 +184,9 @@ int espi_hc_ctx_emu_taf_init(struct espi_hc_context *hc);
 
 /* Read len bytes at addr from target-attached flash (TAFS) into buf. Needs
  * espi_hc_ctx_emu_taf_init() first. One request outstanding; single context, single thread.
- * After a read that failed once its request was sent, the next call first waits until no
- * completion arrives for about 1 s (stale completions are dropped).
+ * After a request that failed once it was sent, the next call first waits until no
+ * completion arrives for that request's completion timeout (stale completions are
+ * dropped).
  * Returns 0, or
  *  -EINVAL     bad args, len 0 or > taf_max_read, buf_sz < len, 4 KB crossing, init not done
  *  -ETIMEDOUT  FLASH_NP_FREE or FLASH_C_AVAIL not seen
@@ -191,6 +197,27 @@ int espi_hc_ctx_emu_taf_init(struct espi_hc_context *hc);
  */
 int espi_hc_ctx_emu_flash_read(struct espi_hc_context *hc, uint32_t addr, uint16_t len,
 			       uint8_t *buf, size_t buf_sz);
+
+/* Erase one block of target-attached flash (TAFS). size is 4096, 32768 or 65536 bytes and
+ * must be declared in 44h; addr must be aligned to size. Needs espi_hc_ctx_emu_taf_init().
+ * One request outstanding; single context, single thread. Any aligned address is accepted:
+ * the caller must keep erases away from areas it needs (e.g. the target's image).
+ * Returns 0, or
+ *  -EINVAL     hc NULL, init not done, size not 4K/32K/64K, addr not aligned (nothing sent)
+ *  -ENOTSUP    size not declared in 44h (nothing sent)
+ *  -ETIMEDOUT  FLASH_NP_FREE not seen: nothing sent, block unchanged. Completion not seen
+ *              in time: the outcome is unknown and the block may be erased. Erase can be
+ *              repeated; the next request first waits for the erase timeout with no
+ *              completion arriving.
+ *  -ENODATA    the target rejected the request (Unsuccessful Completion 0x0E/0x0C), e.g.
+ *              protection or range; the status is logged
+ *  -EIO        protocol error (response code, completion cycle not 0x06, CRC, stale
+ *              completions not cleared)
+ *  other       transport and GET_STATUS errors, passed up unchanged
+ * For -EIO and other errors after the request was sent the outcome is unknown, as for a
+ * completion timeout.
+ */
+int espi_hc_ctx_emu_flash_erase(struct espi_hc_context *hc, uint32_t addr, uint32_t size);
 
 int espi_hc_ctx_emu_update_t2c_vw(struct espi_hc_context *hc, struct espi_hc_vw *vws,
 				  uint8_t nvws);
