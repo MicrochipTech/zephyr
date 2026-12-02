@@ -21,8 +21,13 @@
  *   hdglue scen a                scenario A: AC plug-in, G3 -> S5
  *                                (ends with H2: VW channel on, S5 wires)
  *   hdglue scen b                scenario B: power button, S5 -> S0
+ *   hdglue scen c                scenario C: shutdown, S0 -> S5
+ *   hdglue scen d                scenario D: Deep Sleep, S5 -> DS5 -> S5
+ *   hdglue scen e                scenario E: surprise AC loss from S0
+ *   hdglue scen f                scenario F: watchdog reset from S5
+ *                                (trigger: OOB_RST_WARN VWire)
  *   hdglue vw <wire> <0|1>       send one PCH virtual wire
- *                                (s3 s4 s5 pltrst susstat suswarn)
+ *                                (s3 s4 s5 pltrst susstat suswarn oobrst)
  *   hdglue g3                    back to G3 (rails/AC off, eSPI in reset)
  *   hdglue help
  *
@@ -1503,7 +1508,7 @@ static const struct hcmd hcmds[] = {
 	{"pulse", cmd_pulse, 3, "<output> <ms>  invert an output briefly"},
 	{"log", cmd_log, 2, "<on|off>  print Target output edges"},
 	{"scen", cmd_scen, 2, "<a..f>  a = AC plug-in G3->S5 (+VW on), b = power button S5->S0, c = shutdown S0->S5, d = Deep Sleep S5->DS5->S5, e = AC loss from S0, f = watchdog reset from S5"},
-	{"vw", cmd_vw, 3, "<s3|s4|s5|pltrst|susstat|suswarn> <0|1>  send a PCH VWire"},
+	{"vw", cmd_vw, 3, "<s3|s4|s5|pltrst|susstat|suswarn|oobrst> <0|1>  send a PCH VWire"},
 	{"g3", cmd_g3, 1, "back to G3: rails/AC off, eSPI in reset"},
 };
 
