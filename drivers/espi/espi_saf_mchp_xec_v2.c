@@ -33,6 +33,9 @@ LOG_MODULE_REGISTER(espi_saf, CONFIG_ESPI_LOG_LEVEL);
 
 #define MAX_SAF_FLASH_TIMEOUT_MS 1000ul
 
+/* The TAF flash poll timeout is counted in 32 kHz periods */
+#define SAF_POLL_TIMEOUT_CLK_HZ 32768ull
+
 /* 64 bytes @ 24MHz quad is approx. 6 us */
 #define SAF_WAIT_INTERVAL 8
 
@@ -1092,6 +1095,14 @@ static int ecp_erase(const struct device *dev, struct espi_saf_packet *pkt)
 	return 0;
 }
 
+/* An erase waits for the hardware flash poll timeout, then the read and write limit on top */
+static uint32_t ecp_erase_timeout_ms(const struct espi_taf_xec_config *xcfg)
+{
+	uint64_t ms = ((uint64_t)xcfg->poll_timeout * MSEC_PER_SEC) / SAF_POLL_TIMEOUT_CLK_HZ;
+
+	return (uint32_t)ms + MAX_SAF_FLASH_TIMEOUT_MS;
+}
+
 /*
  * Application can send a flash read, erase, write operation to the attached flash array.
  * NOTE: If the Host eSPI controller has an on-going flash access the EC Portal hardware
@@ -1157,7 +1168,9 @@ static int taf_v2_ecp_access(const struct device *dev, struct espi_saf_packet *p
 	xdat->ecp_hwstatus = 0;
 	sys_set_bit(tb + XEC_TAFS_ECP_START_OFS, XEC_TAFS_ECP_START_EN_POS);
 
-	rc = k_sem_take(&xdat->sync, K_MSEC(MAX_SAF_FLASH_TIMEOUT_MS));
+	rc = k_sem_take(&xdat->sync,
+			K_MSEC(cmd == XEC_TAFS_ECP_CTYPE_ERASE ? ecp_erase_timeout_ms(xcfg)
+							       : MAX_SAF_FLASH_TIMEOUT_MS));
 	if (rc == -EAGAIN) {
 		LOG_ERR("%s timeout", __func__);
 		/* Disarm the done interrupt so a late completion cannot signal a later
