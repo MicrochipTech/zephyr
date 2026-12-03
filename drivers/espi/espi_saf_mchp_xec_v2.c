@@ -931,12 +931,31 @@ static int espi_taf_xec_v2_set_pr(const struct device *dev, const struct espi_sa
 	uint32_t start_addr = 0, lim_addr = 0, wrmap = 0, rdmap = 0;
 	size_t nr = 0;
 
-	if ((pr == NULL) || (pr->nregions >= MCHP_ESPI_SAF_PR_MAX)) {
+	if ((pr == NULL) || (pr->nregions >= MCHP_ESPI_SAF_PR_MAX) ||
+	    ((pr->nregions != 0U) && (pr->pregions == NULL))) {
 		return -EINVAL;
 	}
 
 	if (espi_taf_xec_v2_channel_ready(dev) == true) {
 		return -EAGAIN;
+	}
+
+	/* Check every region before writing any, so a bad entry changes nothing */
+	preg = pr->pregions;
+	for (nr = 0; nr < pr->nregions; nr++, preg++) {
+		if (preg->pr_num >= XEC_TAFS_PROT_RG_MAX_REGIONS) {
+			LOG_ERR("Set PR: bad region number %u", preg->pr_num);
+			return -EINVAL;
+		}
+
+		if ((preg->flags & MCHP_SAF_PR_FLAG_ENABLE) == 0) {
+			continue;
+		}
+
+		if (!IS_ALIGNED(preg->start, KB(4)) || (preg->size == 0U)) {
+			LOG_ERR("Set PR: region[%u] bad start or size", preg->pr_num);
+			return -EINVAL;
+		}
 	}
 
 	preg = pr->pregions;
@@ -945,21 +964,12 @@ static int espi_taf_xec_v2_set_pr(const struct device *dev, const struct espi_sa
 	while (nr != 0) {
 		uint32_t rr = preg->pr_num;
 
-		if (rr >= XEC_TAFS_PROT_RG_MAX_REGIONS) {
-			return -EINVAL;
-		}
-
 		start_addr = XEC_TAF_PROT_RG_START_DFLT;
 		lim_addr = 0;
 		wrmap = 0;
 		rdmap = 0;
 
 		if ((preg->flags & MCHP_SAF_PR_FLAG_ENABLE) != 0) {
-			if (!IS_ALIGNED(preg->start, KB(4))) {
-				LOG_ERR("Set PR: region[%u] start not 4KB aligned", rr);
-				return -EINVAL;
-			}
-
 			start_addr = preg->start >> 12U; /* 4KB alignment */
 			lim_addr = (preg->start + preg->size - 1U) >> 12U;
 			wrmap = preg->master_bm_we;
