@@ -1110,6 +1110,11 @@ static int taf_v2_ecp_access(const struct device *dev, struct espi_saf_packet *p
 		return -EINVAL;
 	}
 
+	if (((cmd == XEC_TAFS_ECP_CTYPE_READ) || (cmd == XEC_TAFS_ECP_CTYPE_WRITE)) &&
+	    (pkt->buf == NULL)) {
+		return -EINVAL;
+	}
+
 	if (espi_taf_xec_v2_channel_ready(dev) == false) {
 		LOG_ERR("TAF is disabled");
 		return -EIO;
