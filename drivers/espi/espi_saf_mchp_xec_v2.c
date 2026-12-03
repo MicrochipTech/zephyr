@@ -277,7 +277,7 @@ static int qmspi_freq_div(uint32_t freqhz, uint32_t *fdiv)
 		return -EDOM;
 	}
 
-	*fdiv = core_clock / freqhz;
+	*fdiv = DIV_ROUND_UP(core_clock, freqhz);
 
 	return 0u;
 }
