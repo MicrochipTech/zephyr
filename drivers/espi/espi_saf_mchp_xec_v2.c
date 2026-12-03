@@ -746,7 +746,7 @@ static void taf_tagmap_init(mm_reg_t taf_base, const struct espi_saf_cfg *cfg)
 		tagm_val = tag_map_dflt[n];
 
 		if (hwcfg->tag_map[n] & MCHP_SAF_HW_CFG_TAGMAP_USE) {
-			tagm_val = hwcfg->tag_map[n];
+			tagm_val = hwcfg->tag_map[n] & ~MCHP_SAF_HW_CFG_TAGMAP_USE;
 		}
 
 		sys_write32(tagm_val, taf_base + tagm_ofs);
