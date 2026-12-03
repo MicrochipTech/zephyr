@@ -5,8 +5,8 @@
  */
 
 /*
- * Host-side `hdglue` bench for the DEC155x desktop glue logic (datasheet
- * ch51) on a DEC1551 Target. This Host plays the PCH, the board rails and the
+ * Host-side `hdglue` bench for the DEC155x desktop glue logic on a DEC1551
+ * Target. This Host plays the PCH, the board rails and the
  * PSU (boards/dglue_bench.overlay lists the wiring).
  *
  * Five outputs drive the Target glue inputs, six inputs watch the Target
@@ -119,10 +119,28 @@ static struct espi_hc_context *hc;
 static bool vw_up; /* H2: VW channel enabled, S5 wires sent */
 static int64_t t_espi_rst_ms; /* last ESPI_nRESET assert (Target SUSWARN# window) */
 
+/* ESPI_nRESET resets the VWires on both sides: put the Host copy back to
+ * the reset values too, or the next PUT_VW of a group resends wires from
+ * before the reset (e.g. SLP_S3# = 1 after scenario E, which pulses PS_ON#
+ * in the next scenario A).
+ */
+static void vw_shadow_reset(void)
+{
+	for (size_t n = 0; n < ESPI_MAX_CT_VW_GROUPS; n++) {
+		hc->c2t_vw[n].levels = hc->c2t_vw[n].reset_val;
+		hc->c2t_vw[n].valid = 0u;
+	}
+	for (size_t n = 0; n < ESPI_MAX_TC_VW_GROUPS; n++) {
+		hc->t2c_vw[n].levels = hc->t2c_vw[n].reset_val;
+		hc->t2c_vw[n].valid = 0u;
+	}
+}
+
 static void espi_reset_assert(void)
 {
 	vw_up = false;
 	(void)espi_hc_ctx_emu_ctrl(hc, 0);
+	vw_shadow_reset();
 	t_espi_rst_ms = k_uptime_get();
 }
 
@@ -332,7 +350,7 @@ static int cmd_log(size_t argc, char **argv)
  *          RSMRST# high -> eSPI link up (ESPI_nRESET released, GET_CONFIG)
  * ---------------------------------------------------------------------
  */
-#define T_SLPSUS_MS 95u /* Fig 51-6: SLP_SUS# >= 95 ms after DPWROK */
+#define T_SLPSUS_MS 95u /* PCH: SLP_SUS# >= 95 ms after DPWROK */
 #define T_S5_MS     10u /* board S5 regulator turn-on */
 
 static unsigned int n_pass;
@@ -545,7 +563,7 @@ static int cmd_vw(size_t argc, char **argv)
 	return -EINVAL;
 }
 
-/* Scenario A: AC plug-in, G3 -> S5 (README 4.A, Fig 51-5) */
+/* Scenario A: AC plug-in, G3 -> S5 (README 4.A) */
 static void scen_a(void)
 {
 	int base[I_NUM];
@@ -573,11 +591,11 @@ static void scen_a(void)
 	(void)set_out(O_V5, 1);
 	t_v5 = t_out_cyc;
 
-	/* 2. Target: DPWROK (FW_DPWROK already set by glue_logic_setting) */
+	/* 2. Target: DPWROK (FW_DPWROK already set at Target boot) */
 	t_dp = wait_in(I_DPWROK, 1, 500u);
 	check(t_dp != 0u && us_between(t_v5, t_dp) >= 20000u &&
 		      us_between(t_v5, t_dp) <= 100000u,
-	      "A1 DPWROK rises 20-100 ms after V5_ALW_MON (Table 51-9 t1)",
+	      "A1 DPWROK rises 20-100 ms after V5_ALW_MON",
 	      t_dp ? us_between(t_v5, t_dp) : 0u, t_dp != 0u);
 	if (t_dp == 0u) {
 		out("[scen] stop: no DPWROK");
@@ -601,10 +619,10 @@ static void scen_a(void)
 	(void)set_out(O_V3, 1);
 	t_v3 = t_out_cyc;
 
-	/* 5. Target: iAMT_PCH_ON -> RSMRST# (glue: >= 20 ms after V3_S5) */
+	/* 5. Target: PCH-on rule -> RSMRST# (glue: >= 20 ms after V3_S5) */
 	t_rs = wait_in(I_RSMRST, 1, 1000u);
 	check(t_rs != 0u && us_between(t_v3, t_rs) >= 20000u,
-	      "A2 RSMRST# rises >= 20 ms after V3_S5 (Table 51-11 t1)",
+	      "A2 RSMRST# rises >= 20 ms after V3_S5",
 	      t_rs ? us_between(t_v3, t_rs) : 0u, t_rs != 0u);
 	if (t_rs == 0u) {
 		out("[scen] stop: no RSMRST#");
@@ -657,8 +675,10 @@ static void scen_a(void)
 	vw_up = (ret == 0) && vw_send_s5();
 	k_msleep(20);
 	check(vw_up && gpio_pin_get_dt(&ins[I_PSON]) == 1 &&
+		      (int)atomic_get(&edge_cnt[I_PSON]) == base[I_PSON] &&
 		      gpio_pin_get_dt(&ins[I_PLTRST2]) == 0,
-	      "A7 PC enabled, VW ready, S5 wires sent; PS_ON# still off, PLTRST_2# low", 0u, false);
+	      "A7 PC enabled, VW ready, S5 wires sent; PS_ON# still off (no edge), "
+	      "PLTRST_2# low", 0u, false);
 
 done:
 	printk("[scen] timeline (Host clock): V5_ALW_MON 0");
@@ -681,7 +701,7 @@ done:
 	printk("\n[scen] Scenario A RESULT: %u pass, %u fail\n", n_pass, n_fail);
 }
 
-/* Scenario B: power button, S5 -> S0 (README 4.B, Fig 51-1/51-2)
+/* Scenario B: power button, S5 -> S0 (README 4.B)
  *
  * Host models: user (button held 200 ms), PCH (16 ms PWRBTN# debounce, then
  * SLP_S5#/S4#/S3# high; PLTRST# released 20 ms after PCH_PWROK), PSU
@@ -741,7 +761,7 @@ static void scen_b(void)
 	/* 4. Target glue: PS_ON# low from SLP_S3# VWire (0x104 = 0x81) */
 	t_pson = wait_from(I_PSON, 0, 100u, m_pson);
 	check(t_s3 != 0u && t_pson != 0u && (int32_t)(t_pson - t_s3) < (int32_t)k_us_to_cyc_ceil32(10000u),
-	      "B2 PS_ON# low within 10 ms of PUT_VW SLP_S3# = 1 (Tbl 51-6)",
+	      "B2 PS_ON# low within 10 ms of PUT_VW SLP_S3# = 1",
 	      (t_pson && t_s3 && (int32_t)(t_pson - t_s3) > 0) ? us_between(t_s3, t_pson) : 0u,
 	      t_pson != 0u);
 	if (t_pson != 0u && t_s3 != 0u && (int32_t)(t_pson - t_s3) < 0) {
@@ -765,7 +785,7 @@ static void scen_b(void)
 	t_sio_up = wait_from(I_SIOPB, 1, 500u, m_sio);
 	check(t_sio_up != 0u && us_between(t_sio, t_sio_up) >= 50000u &&
 		      (int32_t)(t_sio_up - t_s3) >= 0,
-	      "B3 SIO_PWRBTN# low >= 50 ms, released after SLP_S3# VW (Zanzibar)",
+	      "B3 SIO_PWRBTN# low >= 50 ms, released after SLP_S3# VW",
 	      t_sio_up ? us_between(t_sio, t_sio_up) : 0u, t_sio_up != 0u);
 
 	/* 7. PSU: PWR_OK after PS_ON# */
@@ -781,7 +801,7 @@ static void scen_b(void)
 	t_pg3 = wait_in(I_PG3V, 1, 500u);
 	check(t_pg3 != 0u && us_between(t_pg, t_pg3) >= 100000u &&
 		      us_between(t_pg, t_pg3) <= 120000u,
-	      "B4 PWR_GOOD_3V rises 100-120 ms after PWRGD_PS (51.7, Fig 51-2)",
+	      "B4 PWR_GOOD_3V rises 100-120 ms after PWRGD_PS",
 	      t_pg3 ? us_between(t_pg, t_pg3) : 0u, t_pg3 != 0u);
 	check(gpio_pin_get_dt(&ins[I_PLTRST2]) == 0,
 	      "B5 PLTRST_2# still low while PLTRST# VWire asserted", 0u, false);
@@ -797,7 +817,7 @@ static void scen_b(void)
 	t_plt2 = wait_from(I_PLTRST2, 1, 100u, m_plt2);
 	check(t_plt != 0u && t_plt2 != 0u &&
 		      (int32_t)(t_plt2 - t_plt) < (int32_t)k_us_to_cyc_ceil32(10000u),
-	      "B6 PLTRST_2# follows PLTRST# VWire release within 10 ms (Tbl 51-4)",
+	      "B6 PLTRST_2# follows PLTRST# VWire release within 10 ms",
 	      (t_plt2 && t_plt && (int32_t)(t_plt2 - t_plt) > 0) ? us_between(t_plt, t_plt2) : 0u,
 	      t_plt2 != 0u);
 
@@ -892,7 +912,7 @@ static void scen_c(void)
 	t_plt = put_vw(VW_PLTRST, 0);
 	t_plt2 = wait_from(I_PLTRST2, 0, 100u, m_plt2);
 	check(within(t_plt, t_plt2, 10000u),
-	      "C1 PLTRST_2# follows PLTRST# VWire assert within 10 ms (Tbl 51-4)",
+	      "C1 PLTRST_2# follows PLTRST# VWire assert within 10 ms",
 	      dt_us(t_plt, t_plt2), t_plt2 != 0u);
 	during_put(t_plt, t_plt2, "PLTRST_2#", "PLTRST#");
 
@@ -907,12 +927,12 @@ static void scen_c(void)
 	t_s3 = put_vw(VW_S3, 0);
 	t_pg3 = wait_from(I_PG3V, 0, 100u, m_pg3);
 	check(within(t_s3, t_pg3, 10000u),
-	      "C3 PWR_GOOD_3V falls within 10 ms of SLP_S3# = 0, no delay (Tbl 51-7)",
+	      "C3 PWR_GOOD_3V falls within 10 ms of SLP_S3# = 0, no delay",
 	      dt_us(t_s3, t_pg3), t_pg3 != 0u);
 	during_put(t_s3, t_pg3, "PWR_GOOD_3V", "SLP_S3#");
 	t_pson = wait_from(I_PSON, 1, 100u, m_pson);
 	check(within(t_s3, t_pson, 10000u),
-	      "C4 PS_ON# off within 10 ms of SLP_S3# = 0 (Tbl 51-6)", dt_us(t_s3, t_pson),
+	      "C4 PS_ON# off within 10 ms of SLP_S3# = 0", dt_us(t_s3, t_pson),
 	      t_pson != 0u);
 	during_put(t_s3, t_pson, "PS_ON#", "SLP_S3#");
 	(void)put_vw(VW_S4, 0);
@@ -944,7 +964,8 @@ static void scen_c(void)
 		      gpio_pin_get_dt(&ins[I_PLTRST2]) == 0 && gpio_pin_get_dt(&ins[I_SIOPB]) == 1,
 	      "C6 S5: DPWROK RSMRST# high, PWR_GOOD_3V PLTRST_2# low, PS_ON# off, SIO_PWRBTN# high",
 	      0u, false);
-	out("[scen] >>> Target should print 'PWRGD_STATE low: PWR_STATE = 0 (normal shutdown)'");
+	out("[scen] >>> Target should print 'PWRGD_STATE low: PWR_STATE not available (-134)' "
+	    "(SLP_S3# from the VWire: no PWR_STATE)");
 
 	printk("[scen] timeline (Host clock): PLTRST# VW 0");
 	if (t_plt2) {
@@ -971,11 +992,11 @@ static void scen_c(void)
 }
 
 /* ---------------------------------------------------------------------
- * Scenario D: Deep Sleep, S5 -> DS5 -> S5 (README 4.D, Fig 51-6/51-7)
+ * Scenario D: Deep Sleep, S5 -> DS5 -> S5 (README 4.D)
  * PCH: SUSWARN# low, waits for SUSACK#, SLP_SUS# low (DS5), eSPI reset with
  * RSMRST#. Wake: SLP_SUS# high, link up again after RSMRST#, SUSWARN# high.
  * Board: S5 rail (V3_S5) off after RSMRST# low and back after SLP_SUS# high
- * (the EC's PRIM_VR_EN in iAMT_PCH_OFF/ON - not wired on the bench).
+ * (an EC rail enable in the reference firmware - not wired on the bench).
  * ---------------------------------------------------------------------
  */
 #define T_SUSWARN_SKIP_MS 7500u /* Target ignores SUSWARN# 7 s after eSPI reset */
@@ -1093,7 +1114,7 @@ static void scen_d(void)
 	t_sw = put_vw(VW_SUSWARN, 0);
 	t_ack = wait_susack(0u, 1000u);
 	check(t_sw != 0u && t_ack != 0u,
-	      "D1 SUSACK# = 0 after SUSWARN# = 0 (Zanzibar iAMT_S5_NO_ICH)", dt_us(t_sw, t_ack),
+	      "D1 SUSACK# = 0 after SUSWARN# = 0 (Deep Sleep entry)", dt_us(t_sw, t_ack),
 	      t_ack != 0u);
 	if (t_ack == 0u) {
 		out("[scen] stop: no SUSACK#");
@@ -1106,7 +1127,7 @@ static void scen_d(void)
 	t_ss = t_out_cyc;
 	t_rs = wait_from(I_RSMRST, 0, 100u, m_rs);
 	check(within(t_ss, t_rs, 1000u),
-	      "D2 RSMRST# falls within 1 ms of SLP_SUS# low, in hardware (Tbl 51-12)",
+	      "D2 RSMRST# falls within 1 ms of SLP_SUS# low, in hardware",
 	      dt_us(t_ss, t_rs), t_rs != 0u);
 	if (t_rs == 0u) {
 		out("[scen] stop: RSMRST# did not fall");
@@ -1140,7 +1161,7 @@ static void scen_d(void)
 	t_rs2 = wait_from(I_RSMRST, 1, 500u, m_rs);
 	check(t_rs2 != 0u && us_between(t_v3, t_rs2) >= 20000u &&
 		      us_between(t_v3, t_rs2) <= 100000u,
-	      "D5 RSMRST# rises 20-100 ms after V3_S5 (Tbl 51-11, FW_RESUME_RST set again)",
+	      "D5 RSMRST# rises 20-100 ms after V3_S5 (FW_RESUME_RST set again)",
 	      t_rs2 ? us_between(t_v3, t_rs2) : 0u, t_rs2 != 0u);
 	if (t_rs2 == 0u) {
 		out("[scen] stop: no RSMRST#");
@@ -1197,7 +1218,7 @@ done:
 }
 
 /* ---------------------------------------------------------------------
- * Scenario E: surprise AC loss from S0 (README 4.E, Fig 51-8)
+ * Scenario E: surprise AC loss from S0 (README 4.E)
  * Board: V5_ALW_MON drops; PSU holds PWR_OK 16 ms; S5 rail and the PCH
  * DSW well (SLP_SUS#) decay after that. PCH: RSMRST# low resets it, so it
  * asserts ESPI_RESET#. The Target's VTR stays on (EVB supply): the final
@@ -1243,12 +1264,12 @@ static void scen_e(void)
 	uint32_t t_erst = k_cycle_get_32();
 
 	check(within(t_v5, t_dp, 1000u),
-	      "E1 DPWROK falls within 1 ms of V5_ALW_MON low (Tbl 51-9 t2, ~100 ns)",
+	      "E1 DPWROK falls within 1 ms of V5_ALW_MON low (~100 ns)",
 	      dt_us(t_v5, t_dp), t_dp != 0u);
-	check(within(t_v5, t_rs, 1000u), "E2 RSMRST# falls within 1 ms (DPWROK low, Tbl 51-12)",
+	check(within(t_v5, t_rs, 1000u), "E2 RSMRST# falls within 1 ms (DPWROK low)",
 	      dt_us(t_v5, t_rs), t_rs != 0u);
 	check(within(t_v5, t_pg3, 1000u),
-	      "E3 PWR_GOOD_3V falls within 1 ms (51.8.2.1: >= 1 ns before RSMRST#)",
+	      "E3 PWR_GOOD_3V falls within 1 ms (before RSMRST#)",
 	      dt_us(t_v5, t_pg3), t_pg3 != 0u);
 	if (t_pg3 && t_rs) {
 		printk("[scen] info  PWR_GOOD_3V vs RSMRST# on the Host clock: %s (30 us "
@@ -1256,7 +1277,7 @@ static void scen_e(void)
 		       t_pg3 == t_rs ? "same edge time" :
 		       ((int32_t)(t_rs - t_pg3) > 0 ? "PWR_GOOD_3V first" : "RSMRST# first"));
 	}
-	check(within(t_v5, t_pson, 1000u), "E4 PS_ON# off within 1 ms (RSMRST# low, Tbl 51-6)",
+	check(within(t_v5, t_pson, 1000u), "E4 PS_ON# off within 1 ms (RSMRST# low)",
 	      dt_us(t_v5, t_pson), t_pson != 0u);
 
 	printk("[scen] PCH model: RSMRST# low -> ESPI_nRESET asserted +");
@@ -1282,7 +1303,7 @@ static void scen_e(void)
 		t_plt2 = wait_from(I_PLTRST2, 0, 100u, m_plt2);
 	}
 	check(t_plt2 != 0u && gpio_pin_get_dt(&ins[I_PLTRST2]) == 0,
-	      "E5 PLTRST_2# low by the end of the PSU hold-up (Tbl 51-4)", dt_us(t_v5, t_plt2),
+	      "E5 PLTRST_2# low by the end of the PSU hold-up", dt_us(t_v5, t_plt2),
 	      t_plt2 != 0u);
 
 	/* 5. Rails decay; nothing may come back */
@@ -1305,8 +1326,8 @@ static void scen_e(void)
 		      gpio_pin_get_dt(&ins[I_PSON]) == 1,
 	      "E6 G3 (EC VTR still on): all glue outputs low / PS_ON# off, no edge for 150 ms",
 	      0u, false);
-	out("[scen] >>> Target: check 'PWRGD_STATE low: PWR_STATE = ...' (datasheet: 1 = "
-	    "abnormal, SLP_S3# was high)");
+	out("[scen] >>> Target should print 'PWRGD_STATE low: PWR_STATE not available (-134)' "
+	    "(SLP_S3# from the VWire: no PWR_STATE)");
 	out("[scen] >>> next run: 'hdglue scen a' (Host outputs are back at G3)");
 
 	printk("[scen] timeline (Host clock): V5_ALW_MON 0");
@@ -1339,14 +1360,17 @@ static void scen_e(void)
 
 /* ---------------------------------------------------------------------
  * Scenario F: watchdog reset from S5 (README 4.F)
- * Target (Zanzibar HandleWDTIntr): RSMRST# = 0, DPWROK = 0, 100 ms, chip
- * reset; boot runs glue_logic_setting again. Bench trigger: PUT_VW
- * OOB_RST_WARN = 1. PCH: RSMRST# low -> eSPI reset; DPWROK low -> DSW
- * reset, SLP_SUS# low. Board: S5 rail follows SLP_SUS#. Then the PCH
- * repeats scenario A from DPWROK on.
+ * Target watchdog handler: RSMRST# = 0, DPWROK = 0, 100 ms, chip reset;
+ * the boot path sets the glue up again. Bench trigger: PUT_VW
+ * OOB_RST_WARN = 1 makes the Target firmware hang; its watchdog (1 s)
+ * runs the handler. A debug-session Target build (DGLUE_WDT_REAL=0) runs
+ * it at once, without a chip reset. PCH: RSMRST# low -> eSPI reset;
+ * DPWROK low -> DSW reset, SLP_SUS# low. Board: S5 rail follows SLP_SUS#.
+ * Then the PCH repeats scenario A from DPWROK on.
  * ---------------------------------------------------------------------
  */
 #define T_BOOT_MAX_MS 3000u /* Target reboot + glue init */
+#define T_WDT_MAX_MS  1500u /* trigger -> watchdog handler (Target: 1 s timeout) */
 
 static void scen_f(void)
 {
@@ -1367,9 +1391,11 @@ static void scen_f(void)
 	struct mark m_plt2 = mark_of(I_PLTRST2);
 	struct mark m_pson = mark_of(I_PSON);
 
-	/* 1. Bench trigger: the Target runs HandleWDTIntr() */
+	/* 1. Bench trigger: the Target firmware hangs, its watchdog interrupt
+	 * runs the handler (debug-session build: the handler runs at once).
+	 */
 	t_trig = put_vw(VW_OOBRST, 1);
-	t_rs = wait_from(I_RSMRST, 0, 200u, m_rs);
+	t_rs = wait_from(I_RSMRST, 0, T_WDT_MAX_MS, m_rs);
 	t_dp = wait_from(I_DPWROK, 0, 200u, m_dp);
 	if (t_rs) {
 		espi_reset_assert(); /* PCH: RSMRST# low */
@@ -1381,11 +1407,12 @@ static void scen_f(void)
 		(void)set_out(O_V3, 0); /* board: S5 rail follows SLP_SUS# */
 	}
 	(void)espi_hc_set_ct_vwire(hc, 0x03u, 2u, 0u); /* trigger is reset with eSPI */
-	check(t_rs != 0u && dt_us(t_trig, t_rs) < 20000u,
-	      "F1 RSMRST# falls (FW_RESUME_RST = 0, Tbl 51-12)", dt_us(t_trig, t_rs), t_rs != 0u);
+	check(t_rs != 0u && dt_us(t_trig, t_rs) < T_WDT_MAX_MS * 1000u,
+	      "F1 RSMRST# falls within 1.5 s (watchdog handler: FW_RESUME_RST = 0)",
+	      dt_us(t_trig, t_rs), t_rs != 0u);
 	check(t_dp != 0u && t_rs != 0u &&
 		      us_between(MIN(t_dp, t_rs), MAX(t_dp, t_rs)) < 1000u,
-	      "F2 DPWROK falls with RSMRST# (FW_DPWROK = 0, Tbl 51-10), within 1 ms",
+	      "F2 DPWROK falls with RSMRST# (FW_DPWROK = 0), within 1 ms",
 	      dt_us(t_trig, t_dp), t_dp != 0u);
 	if (t_dp && t_rs) {
 		printk("[scen] info  FW writes RSMRST# then DPWROK ns apart; the Host saw %s "
@@ -1398,11 +1425,11 @@ static void scen_f(void)
 		goto done;
 	}
 
-	/* 2. Target: 100 ms, chip reset, boot, glue_logic_setting: DPWROK up */
+	/* 2. Target: 100 ms, chip reset, boot, glue setup: DPWROK up */
 	m_dp = mark_of(I_DPWROK);
 	t_dp2 = wait_from(I_DPWROK, 1, T_BOOT_MAX_MS, m_dp);
 	check(t_dp2 != 0u && us_between(t_dp, t_dp2) >= 100000u,
-	      "F3 DPWROK low >= 100 ms (delay_ms(100) + chip reset + boot), then back",
+	      "F3 DPWROK low >= 100 ms (handler delay + chip reset + boot), then back",
 	      t_dp2 ? us_between(t_dp, t_dp2) : 0u, t_dp2 != 0u);
 	if (t_dp2 == 0u) {
 		out("[scen] stop: DPWROK did not come back (Target rebooted?)");
@@ -1424,7 +1451,7 @@ static void scen_f(void)
 	t_v3 = t_out_cyc;
 	t_rs2 = wait_from(I_RSMRST, 1, 1000u, m_rs);
 	check(t_rs2 != 0u && us_between(t_v3, t_rs2) >= 20000u,
-	      "F4 RSMRST# rises >= 20 ms after V3_S5 again (iAMT_PCH_ON after reboot)",
+	      "F4 RSMRST# rises >= 20 ms after V3_S5 again (PCH-on rule after reboot)",
 	      t_rs2 ? us_between(t_v3, t_rs2) : 0u, t_rs2 != 0u);
 	if (t_rs2 == 0u) {
 		goto done;

@@ -4,15 +4,15 @@ This Host EVB plays the PCH, the board rails and the PSU for bench-testing
 the DEC155x desktop glue logic on a second EVB, the **Target**: a DEC1551
 on `mec_assy6941_dec1557_nb`.
 
-The Target application, the wiring with header pins, the test steps and
+The Target application, the wiring with header pins, the scenarios and
 the results live here:
 
 | | |
 |---|---|
 | Repository | https://github.com/MicrochipTech/mec5_zapps_z4_4 |
 | Branch | `c21974_1126_app_dec1551_dglue` |
-| Path | `app_dglue` (see `app_dglue/README.md` for the wiring, steps, scenarios and bench notes) |
-| Chip tested | DEC1551K-B0 (desktop glue logic, datasheet chapter 51) |
+| Path | `app_dglue` (see `app_dglue/README.md` for the wiring, devicetree setup, scenarios and bench notes) |
+| Chip tested | DEC1551K-B0 (desktop glue logic) |
 
 ## What the Host does
 
@@ -68,7 +68,7 @@ before.
 
 ## Start-up order
 
-1. Start the **Target** (`app_dglue`, `DGLUE_STEP 10`). It waits for the
+1. Start the **Target** (`app_dglue`). It waits for the
    Host with all glue outputs low.
 2. Reset this **Host**. Expect `hdglue ready: type 'hdglue help'`.
 3. `hdglue g3`, then `hdglue scen a`, then any of `scen b` to `scen f`.
@@ -95,7 +95,7 @@ Levels are electrical (1 = high). The `hdglue` prefix is optional.
 | c | shutdown, S0 → S5 | S0 |
 | d | Deep Sleep, S5 → DS5 → S5 (waits out the Target's 7 s SUSWARN# window) | S5 |
 | e | surprise AC loss from S0 | S0 |
-| f | watchdog reset from S5 (trigger: OOB_RST_WARN VWire) | S5 |
+| f | watchdog reset from S5 (trigger: OOB_RST_WARN VWire hangs the Target firmware; its watchdog fires within 1 s) | S5 |
 
 Results and expected Target logs are in `app_dglue/README.md`.
 
