@@ -19,6 +19,8 @@
  *   2 Host GPIO226 J10.6   -> Target GPIO036 PWRGD_PS   (PSU power good)
  *   3 Host GPIO104 J4.2    -> Target GPIO221 SLP_SUS#   (from PCH)
  *   4 Host GPIO105 J4.4    -> Target GPIO023 PWRBTN#    (front-panel button)
+ *   5 Host GPIO126 J23.1   -> Target GPIO022 PWRGD_S0IX (alternate power good)
+ *   6 Host GPIO060 J6.9    -> Target GPIO030 SLP_S0#    (from PCH, S0ix)
  *
  * Target glue outputs -> Host inputs (dglue-in-gpios, in this order):
  *   0 Host GPIO003 TP40.2  <- Target GPIO106 DPWROK
@@ -42,7 +44,9 @@
 				  <MCHP_GPIO_DECODE_025 GPIO_ACTIVE_HIGH>,
 				  <MCHP_GPIO_DECODE_226 GPIO_ACTIVE_HIGH>,
 				  <MCHP_GPIO_DECODE_104 GPIO_ACTIVE_HIGH>,
-				  <MCHP_GPIO_DECODE_105 GPIO_ACTIVE_HIGH>;
+				  <MCHP_GPIO_DECODE_105 GPIO_ACTIVE_HIGH>,
+				  <MCHP_GPIO_DECODE_126 GPIO_ACTIVE_HIGH>,
+				  <MCHP_GPIO_DECODE_060 GPIO_ACTIVE_HIGH>;
 		dglue-in-gpios = <MCHP_GPIO_DECODE_003 GPIO_ACTIVE_HIGH>,
 				 <MCHP_GPIO_DECODE_202 GPIO_ACTIVE_HIGH>,
 				 <MCHP_GPIO_DECODE_004 GPIO_ACTIVE_HIGH>,

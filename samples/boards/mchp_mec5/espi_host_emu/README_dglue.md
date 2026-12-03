@@ -23,7 +23,7 @@ the results live here:
 2. Acts as the PCH on eSPI: releases ESPI_RESET# after RSMRST#, runs
    GET_CONFIG, enables the PC and VW channels, sends the SLP_Sx#, PLTRST#,
    SUS_STAT#, SUSWARN# and OOB_RST_WARN wires and reads SUSACK# back.
-3. Runs scenarios A-F and prints PASS/FAIL per check, and takes `hdglue`
+3. Runs scenarios A-G and prints PASS/FAIL per check, and takes `hdglue`
    commands on its console.
 
 ## Wiring (Host EVB <-> Target EVB)
@@ -37,6 +37,8 @@ Glue signals are 3.3 V (VTR1); eSPI is 1.8 V (VTR2). Common GND.
 | GPIO226 J10.6 | → | GPIO036 | PWRGD_PS |
 | GPIO104 J4.2 | → | GPIO221 | SLP_SUS# |
 | GPIO105 J4.4 | → | GPIO023 | PWRBTN# |
+| GPIO126 J23.1 | → | GPIO022 | PWRGD_S0IX |
+| GPIO060 J6.9 | → | GPIO030 | SLP_S0# |
 | GPIO003 TP40.2 | ← | GPIO106 | DPWROK |
 | GPIO202 J10.5 | ← | GPIO226 | RSMRST# |
 | GPIO004 TP40.1 | ← | GPIO062 | PWR_GOOD_3V |
@@ -71,7 +73,7 @@ before.
 1. Start the **Target** (`app_dglue`). It waits for the
    Host with all glue outputs low.
 2. Reset this **Host**. Expect `hdglue ready: type 'hdglue help'`.
-3. `hdglue g3`, then `hdglue scen a`, then any of `scen b` to `scen f`.
+3. `hdglue g3`, then `hdglue scen a`, then any of `scen b` to `scen g`.
 
 ## Commands
 
@@ -80,12 +82,12 @@ Levels are electrical (1 = high). The `hdglue` prefix is optional.
 | Command | Action |
 |---|---|
 | `hdglue pins` | Show driven outputs and read inputs |
-| `hdglue pin <v5\|v3\|pwrgd\|slpsus\|pwrbtn> <0\|1>` | Drive a Target glue input |
+| `hdglue pin <v5\|v3\|pwrgd\|slpsus\|pwrbtn\|pgs0ix\|slps0> <0\|1>` | Drive a Target glue input |
 | `hdglue pulse <output> <ms>` | Invert an output for `<ms>`, then restore |
 | `hdglue log <on\|off>` | Print Target output edges (default on) |
 | `hdglue vw <s3\|s4\|s5\|pltrst\|susstat\|suswarn\|oobrst> <0\|1>` | Send one PCH VWire |
 | `hdglue g3` | Back to G3: rails/AC off, eSPI in reset |
-| `hdglue scen <a..f>` | Run a scenario (below) |
+| `hdglue scen <a..g>` | Run a scenario (below) |
 | `hdglue help` | List the commands |
 
 | Scenario | Flow | Start from |
@@ -96,6 +98,7 @@ Levels are electrical (1 = high). The `hdglue` prefix is optional.
 | d | Deep Sleep, S5 → DS5 → S5 (waits out the Target's 7 s SUSWARN# window) | S5 |
 | e | surprise AC loss from S0 | S0 |
 | f | watchdog reset from S5 (trigger: OOB_RST_WARN VWire hangs the Target firmware; its watchdog fires within 1 s) | S5 |
+| g | S0ix: SLP_S0# low, PSU idle (PWR_GOOD_3V from PWRGD_S0IX), exit, then a PWRGD_S0IX fault and platform reset | S0 |
 
 Results and expected Target logs are in `app_dglue/README.md`.
 

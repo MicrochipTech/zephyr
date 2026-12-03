@@ -62,12 +62,12 @@ LOG_MODULE_REGISTER(dglue_host, CONFIG_LOG_DEFAULT_LEVEL);
 
 #define USER_NODE DT_PATH(zephyr_user)
 
-BUILD_ASSERT(DT_PROP_LEN(USER_NODE, dglue_out_gpios) == 5,
-	     "dglue-out-gpios: V5_ALW_MON V3_S5 PWRGD_PS SLP_SUS# PWRBTN#");
+BUILD_ASSERT(DT_PROP_LEN(USER_NODE, dglue_out_gpios) == 7,
+	     "dglue-out-gpios: V5_ALW_MON V3_S5 PWRGD_PS SLP_SUS# PWRBTN# PWRGD_S0IX SLP_S0#");
 BUILD_ASSERT(DT_PROP_LEN(USER_NODE, dglue_in_gpios) == 6,
 	     "dglue-in-gpios: DPWROK RSMRST# PWR_GOOD_3V PLTRST_2# PS_ON# SIO_PWRBTN#");
 
-enum { O_V5, O_V3, O_PWRGD, O_SLPSUS, O_PWRBTN, O_NUM };
+enum { O_V5, O_V3, O_PWRGD, O_SLPSUS, O_PWRBTN, O_PGS0IX, O_SLPS0, O_NUM };
 enum { I_DPWROK, I_RSMRST, I_PG3V, I_PLTRST2, I_PSON, I_SIOPB, I_NUM };
 
 static const struct gpio_dt_spec outs[O_NUM] = {
@@ -76,6 +76,8 @@ static const struct gpio_dt_spec outs[O_NUM] = {
 	GPIO_DT_SPEC_GET_BY_IDX(USER_NODE, dglue_out_gpios, 2),
 	GPIO_DT_SPEC_GET_BY_IDX(USER_NODE, dglue_out_gpios, 3),
 	GPIO_DT_SPEC_GET_BY_IDX(USER_NODE, dglue_out_gpios, 4),
+	GPIO_DT_SPEC_GET_BY_IDX(USER_NODE, dglue_out_gpios, 5),
+	GPIO_DT_SPEC_GET_BY_IDX(USER_NODE, dglue_out_gpios, 6),
 };
 static const struct gpio_dt_spec ins[I_NUM] = {
 	GPIO_DT_SPEC_GET_BY_IDX(USER_NODE, dglue_in_gpios, 0),
@@ -86,16 +88,22 @@ static const struct gpio_dt_spec ins[I_NUM] = {
 	GPIO_DT_SPEC_GET_BY_IDX(USER_NODE, dglue_in_gpios, 5),
 };
 
-static const char *const out_key[O_NUM] = {"v5", "v3", "pwrgd", "slpsus", "pwrbtn"};
-static const char *const out_name[O_NUM] = {"V5_ALW_MON", "V3_S5", "PWRGD_PS", "SLP_SUS#",
-					    "PWRBTN#"};
-static const char *const out_tgt[O_NUM] = {"T112", "T046", "T036", "T221", "T023"};
+static const char *const out_key[O_NUM] = {"v5",     "v3",     "pwrgd", "slpsus",
+					   "pwrbtn", "pgs0ix", "slps0"};
+static const char *const out_name[O_NUM] = {"V5_ALW_MON", "V3_S5",      "PWRGD_PS", "SLP_SUS#",
+					    "PWRBTN#",    "PWRGD_S0IX", "SLP_S0#"};
+static const char *const out_tgt[O_NUM] = {"T112", "T046", "T036", "T221",
+					   "T023", "T022", "T030"};
 static const char *const in_name[I_NUM] = {"DPWROK", "RSMRST#", "PWR_GOOD_3V",
 					   "PLTRST_2#", "PS_ON#", "SIO_PWRBTN#"};
 static const char *const in_tgt[I_NUM] = {"T106", "T226", "T062", "T125", "T057", "T121"};
 
-/* G3 idle: no AC, rails off, SLP_SUS# asserted, button released (high). */
-static const uint8_t out_idle[O_NUM] = {0, 0, 0, 0, 1};
+/* G3 idle: no AC, rails off, SLP_SUS# asserted, button released (high).
+ * Bench model for S0ix: the alternate power path is always good
+ * (PWRGD_S0IX high) and the PCH is not idle (SLP_S0# high) unless
+ * scenario G moves them.
+ */
+static const uint8_t out_idle[O_NUM] = {0, 0, 0, 0, 1, 1, 1};
 static uint8_t out_lvl[O_NUM];
 
 /* Time of the last Host output change, for "since" deltas on input edges. */
@@ -267,7 +275,7 @@ static int out_index(const char *s)
 			return i;
 		}
 	}
-	out("error: output must be v5|v3|pwrgd|slpsus|pwrbtn");
+	out("error: output must be v5|v3|pwrgd|slpsus|pwrbtn|pgs0ix|slps0");
 	return -1;
 }
 
@@ -433,6 +441,8 @@ static int cmd_g3(size_t argc, char **argv)
 	(void)set_out(O_SLPSUS, 0);
 	(void)set_out(O_V5, 0);
 	(void)set_out(O_PWRBTN, 1);
+	(void)set_out(O_PGS0IX, 1);
+	(void)set_out(O_SLPS0, 1);
 	k_msleep(200);
 	print_edges();
 	return 0;
@@ -1499,6 +1509,110 @@ done:
 	printk("\n[scen] Scenario F RESULT: %u pass, %u fail\n", n_pass, n_fail);
 }
 
+/* ---------------------------------------------------------------------
+ * Scenario G: S0ix from S0 (README 4.G)
+ * Target: s0ix child with detect-source "slp-s0" and pwrgd-source "s0ix";
+ * the Target firmware enables S0ix detection on each PLTRST# release
+ * (scenario B). In S0ix the PSU may idle (PWRGD_PS low) while PWR_GOOD_3V
+ * follows PWRGD_S0IX from the alternate power path.
+ * ---------------------------------------------------------------------
+ */
+#define T_S0IX_MS 20u  /* PCH: settle between S0ix wire changes */
+#define T_WATCH_MS 200u /* watch PWR_GOOD_3V beyond its 100-120 ms delay */
+
+static bool pg3_quiet(struct mark m)
+{
+	return gpio_pin_get_dt(&ins[I_PG3V]) == 1 && atomic_get(&edge_cnt[I_PG3V]) == m.n;
+}
+
+static void scen_g(void)
+{
+	uint32_t t_f, t_pg3, t_plt, t_plt2, t_pg, t_plt2b;
+
+	n_pass = 0u;
+	n_fail = 0u;
+	if (!vw_up || out_lvl[O_PWRGD] != 1u || !gpio_pin_get_dt(&ins[I_PG3V]) ||
+	    !gpio_pin_get_dt(&ins[I_PLTRST2]) || out_lvl[O_PGS0IX] != 1u ||
+	    out_lvl[O_SLPS0] != 1u) {
+		out("[scen] not in S0 - run 'hdglue scen b' first");
+		return;
+	}
+	out("[scen] ===== Scenario G: S0ix from S0 =====");
+
+	struct mark m_pg3 = mark_of(I_PG3V);
+	struct mark m_plt2 = mark_of(I_PLTRST2);
+
+	/* 1. PCH enters S0ix: PWRGD_STATE switches to PWRGD_S0IX (high) */
+	(void)set_out(O_SLPS0, 0);
+	k_msleep(T_S0IX_MS);
+	check(pg3_quiet(m_pg3), "G1 SLP_S0# low (S0ix): PWR_GOOD_3V stays high, no edge", 0u,
+	      false);
+
+	/* 2. PSU idles in S0ix */
+	(void)set_out(O_PWRGD, 0);
+	k_msleep(T_WATCH_MS);
+	bool g2 = pg3_quiet(m_pg3);
+
+	check(g2, "G2 PWRGD_PS low in S0ix: PWR_GOOD_3V stays high (from PWRGD_S0IX)", 0u,
+	      false);
+	if (!g2) {
+		out("[scen] info  PWR_GOOD_3V moved: S0ix not detected - check the Target "
+		    "'[irq ] S0IX' line, DET_EN and the SLP_S0# polarity");
+	}
+
+	/* 3. Exit: PSU back first, then the PCH leaves S0ix */
+	(void)set_out(O_PWRGD, 1);
+	k_msleep(T_S0IX_MS);
+	(void)set_out(O_SLPS0, 1);
+	k_msleep(T_WATCH_MS);
+	check(pg3_quiet(m_pg3) && gpio_pin_get_dt(&ins[I_PLTRST2]) == 1 &&
+		      atomic_get(&edge_cnt[I_PLTRST2]) == m_plt2.n,
+	      "G3 S0ix exit (PWRGD_PS, then SLP_S0# high): no PWR_GOOD_3V / PLTRST_2# edge", 0u,
+	      false);
+
+	/* 4. Fault: S0ix again with the PSU idle, then the alternate power
+	 * good is lost
+	 */
+	(void)set_out(O_SLPS0, 0);
+	k_msleep(T_S0IX_MS);
+	(void)set_out(O_PWRGD, 0);
+	k_msleep(T_S0IX_MS);
+	m_pg3 = mark_of(I_PG3V);
+	(void)set_out(O_PGS0IX, 0);
+	t_f = t_out_cyc;
+	t_pg3 = wait_from(I_PG3V, 0, 100u, m_pg3);
+	check(within(t_f, t_pg3, 1000u),
+	      "G4 PWRGD_S0IX low in S0ix: PWR_GOOD_3V falls within 1 ms", dt_us(t_f, t_pg3),
+	      t_pg3 != 0u);
+
+	/* 5. PCH: power good lost -> platform reset (Target: detection cleared) */
+	m_plt2 = mark_of(I_PLTRST2);
+	t_plt = put_vw(VW_PLTRST, 0);
+	t_plt2 = wait_from(I_PLTRST2, 0, 100u, m_plt2);
+	check(within(t_plt, t_plt2, 10000u), "G5 PCH resets the platform: PLTRST_2# low",
+	      dt_us(t_plt, t_plt2), t_plt2 != 0u);
+	out("[scen] >>> Target should print 'PLTRST# low -> S0ix detection reads 0'");
+
+	/* 6. Recovery to S0: S0ix wires idle, PSU back, PLTRST# released */
+	(void)set_out(O_SLPS0, 1);
+	(void)set_out(O_PGS0IX, 1);
+	m_pg3 = mark_of(I_PG3V);
+	(void)set_out(O_PWRGD, 1);
+	t_pg = t_out_cyc;
+	t_pg3 = wait_from(I_PG3V, 1, 300u, m_pg3);
+	k_msleep(T_PLTRST_MS);
+	m_plt2 = mark_of(I_PLTRST2);
+	(void)put_vw(VW_PLTRST, 1);
+	t_plt2b = wait_from(I_PLTRST2, 1, 100u, m_plt2);
+	check(t_pg3 != 0u && us_between(t_pg, t_pg3) >= 100000u &&
+		      us_between(t_pg, t_pg3) <= 125000u && t_plt2b != 0u,
+	      "G6 back in S0: PWR_GOOD_3V 100-120 ms after PWRGD_PS, PLTRST_2# high",
+	      t_pg3 ? us_between(t_pg, t_pg3) : 0u, t_pg3 != 0u);
+	out("[scen] >>> Target should print 'PLTRST# high -> S0ix detection enabled, reads 1'");
+
+	printk("[scen] Scenario G RESULT: %u pass, %u fail\n", n_pass, n_fail);
+}
+
 static int cmd_scen(size_t argc, char **argv)
 {
 	ARG_UNUSED(argc);
@@ -1514,8 +1628,10 @@ static int cmd_scen(size_t argc, char **argv)
 		scen_e();
 	} else if (strcmp(argv[1], "f") == 0) {
 		scen_f();
+	} else if (strcmp(argv[1], "g") == 0) {
+		scen_g();
 	} else {
-		out("error: scenarios: a b c d e f");
+		out("error: scenarios: a b c d e f g");
 		return -EINVAL;
 	}
 	print_edges();
@@ -1531,10 +1647,10 @@ struct hcmd {
 
 static const struct hcmd hcmds[] = {
 	{"pins", cmd_pins, 1, "show driven outputs and read inputs"},
-	{"pin", cmd_pin, 3, "<v5|v3|pwrgd|slpsus|pwrbtn> <0|1>  drive an output"},
+	{"pin", cmd_pin, 3, "<v5|v3|pwrgd|slpsus|pwrbtn|pgs0ix|slps0> <0|1>  drive an output"},
 	{"pulse", cmd_pulse, 3, "<output> <ms>  invert an output briefly"},
 	{"log", cmd_log, 2, "<on|off>  print Target output edges"},
-	{"scen", cmd_scen, 2, "<a..f>  a = AC plug-in G3->S5 (+VW on), b = power button S5->S0, c = shutdown S0->S5, d = Deep Sleep S5->DS5->S5, e = AC loss from S0, f = watchdog reset from S5"},
+	{"scen", cmd_scen, 2, "<a..f>  a = AC plug-in G3->S5 (+VW on), b = power button S5->S0, c = shutdown S0->S5, d = Deep Sleep S5->DS5->S5, e = AC loss from S0, f = watchdog reset from S5, g = S0ix from S0"},
 	{"vw", cmd_vw, 3, "<s3|s4|s5|pltrst|susstat|suswarn|oobrst> <0|1>  send a PCH VWire"},
 	{"g3", cmd_g3, 1, "back to G3: rails/AC off, eSPI in reset"},
 };
