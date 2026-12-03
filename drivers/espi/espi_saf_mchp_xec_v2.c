@@ -1147,6 +1147,7 @@ static int taf_v2_ecp_access(const struct device *dev, struct espi_saf_packet *p
 	sys_write32(0, tb + XEC_TAFS_ECP_IER_OFS);
 	sys_write32(XEC_TAFS_ECP_SR_MSK, tb + XEC_TAFS_ECP_SR_OFS);
 	soc_ecia_girq_status_clear(xcfg->girq, xcfg->girq_pos);
+	k_sem_reset(&xdat->sync);
 
 	/* NOTE: errors cause Done to be set along with error status bits */
 	sys_set_bit(tb + XEC_TAFS_ECP_IER_OFS, XEC_TAFS_ECP_IER_DONE_EN_POS);
@@ -1159,8 +1160,13 @@ static int taf_v2_ecp_access(const struct device *dev, struct espi_saf_packet *p
 	rc = k_sem_take(&xdat->sync, K_MSEC(MAX_SAF_FLASH_TIMEOUT_MS));
 	if (rc == -EAGAIN) {
 		LOG_ERR("%s timeout", __func__);
+		/* Disarm the done interrupt so a late completion cannot signal a later
+		 * request. The command may still be using the portal buffer, so leave it.
+		 */
+		sys_write32(0, tb + XEC_TAFS_ECP_IER_OFS);
+		soc_ecia_girq_status_clear(xcfg->girq, xcfg->girq_pos);
 		rc = -ETIMEDOUT;
-		goto ecp_acc_exit;
+		goto ecp_acc_unlock;
 	}
 
 	LOG_DBG("%s wake on semaphore", __func__);
@@ -1178,6 +1184,7 @@ static int taf_v2_ecp_access(const struct device *dev, struct espi_saf_packet *p
 
 ecp_acc_exit:
 	clear_ecp_mem(dev);
+ecp_acc_unlock:
 	k_mutex_unlock(&xdat->ecp_lock);
 
 	return rc;
