@@ -23,7 +23,7 @@ the results live here:
 2. Acts as the PCH on eSPI: releases ESPI_RESET# after RSMRST#, runs
    GET_CONFIG, enables the PC and VW channels, sends the SLP_Sx#, PLTRST#,
    SUS_STAT#, SUSWARN# and OOB_RST_WARN wires and reads SUSACK# back.
-3. Runs scenarios A-G and prints PASS/FAIL per check, and takes `hdglue`
+3. Runs scenarios A-H and prints PASS/FAIL per check, and takes `hdglue`
    commands on its console.
 
 ## Wiring (Host EVB <-> Target EVB)
@@ -73,7 +73,7 @@ before.
 1. Start the **Target** (`app_dglue`). It waits for the
    Host with all glue outputs low.
 2. Reset this **Host**. Expect `hdglue ready: type 'hdglue help'`.
-3. `hdglue g3`, then `hdglue scen a`, then any of `scen b` to `scen g`.
+3. `hdglue g3`, then `hdglue scen a`, then any of `scen b` to `scen g` (`scen h <c10|and>` needs a matching Target build).
 
 ## Commands
 
@@ -85,9 +85,9 @@ Levels are electrical (1 = high). The `hdglue` prefix is optional.
 | `hdglue pin <v5\|v3\|pwrgd\|slpsus\|pwrbtn\|pgs0ix\|slps0> <0\|1>` | Drive a Target glue input |
 | `hdglue pulse <output> <ms>` | Invert an output for `<ms>`, then restore |
 | `hdglue log <on\|off>` | Print Target output edges (default on) |
-| `hdglue vw <s3\|s4\|s5\|pltrst\|susstat\|suswarn\|oobrst> <0\|1>` | Send one PCH VWire |
+| `hdglue vw <s3\|s4\|s5\|pltrst\|susstat\|suswarn\|oobrst\|c10> <0\|1>` | Send one PCH VWire |
 | `hdglue g3` | Back to G3: rails/AC off, eSPI in reset |
-| `hdglue scen <a..g>` | Run a scenario (below) |
+| `hdglue scen <a..h> [c10\|and]` | Run a scenario (below) |
 | `hdglue help` | List the commands |
 
 | Scenario | Flow | Start from |
@@ -99,6 +99,7 @@ Levels are electrical (1 = high). The `hdglue` prefix is optional.
 | e | surprise AC loss from S0 | S0 |
 | f | watchdog reset from S5 (trigger: OOB_RST_WARN VWire hangs the Target firmware; its watchdog fires within 1 s) | S5 |
 | g | S0ix: SLP_S0# low, PSU idle (PWR_GOOD_3V from PWRGD_S0IX), exit, then a PWRGD_S0IX fault and platform reset | S0 |
+| h | S0ix with C10 from the HOST_C10 VWire: `h c10` (Target `s0ix_c10.overlay`) or `h and` (Target `s0ix_slp_s0_and_c10.overlay`, S0ix only with SLP_S0# AND C10) | S0 |
 
 Results and expected Target logs are in `app_dglue/README.md`.
 

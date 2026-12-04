@@ -462,8 +462,9 @@ static const struct {
 	{"s5", "SLP_S5#", 0x02u, 2u},       {"susstat", "SUS_STAT#", 0x03u, 0u},
 	{"pltrst", "PLTRST#", 0x03u, 1u},   {"suswarn", "SUSWARN#", 0x41u, 0u},
 	{"oobrst", "OOB_RST_WARN", 0x03u, 2u}, /* scen f: bench WDT trigger */
+	{"c10", "HOST_C10", 0x47u, 0u},        /* scen h: S0ix C10 term */
 };
-enum { VW_S3, VW_S4, VW_S5, VW_SUSSTAT, VW_PLTRST, VW_SUSWARN, VW_OOBRST };
+enum { VW_S3, VW_S4, VW_S5, VW_SUSSTAT, VW_PLTRST, VW_SUSWARN, VW_OOBRST, VW_C10 };
 
 /* Set one wire and send its host index; returns the cycle count right after
  * the PUT_VW transaction finished (0 on error).
@@ -1621,9 +1622,91 @@ static void scen_g(void)
 	printk("[scen] Scenario G RESULT: %u pass, %u fail\n", n_pass, n_fail);
 }
 
+/* ---------------------------------------------------------------------
+ * Scenario H: S0ix with the C10 term from the HOST_C10 VWire (README 4.H)
+ * Target built with boards/s0ix_c10.overlay ("c10": S0ix = C10) or
+ * boards/s0ix_slp_s0_and_c10.overlay ("and": S0ix = SLP_S0# AND C10).
+ * Where S0ix is expected, the PSU idles briefly (PWRGD_PS low) and
+ * PWR_GOOD_3V must stay high; where it is not, only the Target log
+ * ('[irq ] S0IX') shows it, as dropping PWRGD_PS would drop PWR_GOOD_3V.
+ * ---------------------------------------------------------------------
+ */
+static void s0ix_probe(const char *id, struct mark *m)
+{
+	char what[96];
+
+	(void)set_out(O_PWRGD, 0);
+	k_msleep(T_WATCH_MS);
+	snprintk(what, sizeof(what), "%s S0ix expected: PWRGD_PS low, PWR_GOOD_3V stays high",
+		 id);
+	check(pg3_quiet(*m), what, 0u, false);
+	(void)set_out(O_PWRGD, 1); /* PSU back while still in S0ix */
+	k_msleep(T_WATCH_MS);
+	*m = mark_of(I_PG3V);
+}
+
+static void no_edge(const char *id, const char *expect, struct mark m)
+{
+	char what[112];
+
+	k_msleep(T_S0IX_MS);
+	snprintk(what, sizeof(what), "%s no PWR_GOOD_3V edge (Target: %s)", id, expect);
+	check(pg3_quiet(m), what, 0u, false);
+}
+
+static void scen_h(bool and_mode)
+{
+	n_pass = 0u;
+	n_fail = 0u;
+	if (!vw_up || out_lvl[O_PWRGD] != 1u || !gpio_pin_get_dt(&ins[I_PG3V]) ||
+	    !gpio_pin_get_dt(&ins[I_PLTRST2]) || out_lvl[O_PGS0IX] != 1u ||
+	    out_lvl[O_SLPS0] != 1u) {
+		out("[scen] not in S0 - run 'hdglue scen b' first");
+		return;
+	}
+	out("[scen] ===== Scenario H (%s): S0ix with C10 from the HOST_C10 VWire =====",
+	    and_mode ? "SLP_S0# AND C10" : "C10");
+	out("[scen] Target must be built with boards/s0ix_%s.overlay",
+	    and_mode ? "slp_s0_and_c10" : "c10");
+
+	struct mark m = mark_of(I_PG3V);
+
+	(void)put_vw(VW_C10, 0); /* known start */
+	k_msleep(T_S0IX_MS);
+
+	/* 1. C10 only */
+	(void)put_vw(VW_C10, 1);
+	if (and_mode) {
+		no_edge("H1 C10 = 1, SLP_S0# high:", "no S0IX line, SLP_S0# still high", m);
+	} else {
+		k_msleep(T_S0IX_MS);
+		s0ix_probe("H1 C10 = 1, SLP_S0# high:", &m);
+	}
+
+	/* 2. C10 and SLP_S0# */
+	(void)set_out(O_SLPS0, 0);
+	if (and_mode) {
+		k_msleep(T_S0IX_MS);
+		s0ix_probe("H2 C10 = 1, SLP_S0# low:", &m);
+	} else {
+		no_edge("H2 C10 = 1, SLP_S0# low:", "still S0IX = 1, no new line", m);
+	}
+
+	/* 3. C10 off, SLP_S0# still low */
+	(void)put_vw(VW_C10, 0);
+	no_edge("H3 C10 = 0, SLP_S0# low:", "S0IX = 0", m);
+
+	/* 4. SLP_S0# back high: S0 */
+	(void)set_out(O_SLPS0, 1);
+	no_edge("H4 SLP_S0# high, back in S0:", "no S0IX line", m);
+	check(gpio_pin_get_dt(&ins[I_PLTRST2]) == 1,
+	      "H5 PLTRST_2# high throughout (no platform reset)", 0u, false);
+
+	printk("[scen] Scenario H RESULT: %u pass, %u fail\n", n_pass, n_fail);
+}
+
 static int cmd_scen(size_t argc, char **argv)
 {
-	ARG_UNUSED(argc);
 	if (strcmp(argv[1], "a") == 0) {
 		scen_a();
 	} else if (strcmp(argv[1], "b") == 0) {
@@ -1638,8 +1721,14 @@ static int cmd_scen(size_t argc, char **argv)
 		scen_f();
 	} else if (strcmp(argv[1], "g") == 0) {
 		scen_g();
+	} else if (strcmp(argv[1], "h") == 0 && argc == 3 &&
+		   (strcmp(argv[2], "c10") == 0 || strcmp(argv[2], "and") == 0)) {
+		scen_h(strcmp(argv[2], "and") == 0);
+	} else if (strcmp(argv[1], "h") == 0) {
+		out("error: 'hdglue scen h c10' or 'hdglue scen h and' (match the Target build)");
+		return -EINVAL;
 	} else {
-		out("error: scenarios: a b c d e f g");
+		out("error: scenarios: a b c d e f g h");
 		return -EINVAL;
 	}
 	print_edges();
@@ -1651,6 +1740,7 @@ struct hcmd {
 	int (*fn)(size_t argc, char **argv);
 	uint8_t argc; /* including the command name */
 	const char *help;
+	uint8_t argc_max; /* 0: exactly argc */
 };
 
 static const struct hcmd hcmds[] = {
@@ -1658,8 +1748,8 @@ static const struct hcmd hcmds[] = {
 	{"pin", cmd_pin, 3, "<v5|v3|pwrgd|slpsus|pwrbtn|pgs0ix|slps0> <0|1>  drive an output"},
 	{"pulse", cmd_pulse, 3, "<output> <ms>  invert an output briefly"},
 	{"log", cmd_log, 2, "<on|off>  print Target output edges"},
-	{"scen", cmd_scen, 2, "<a..f>  a = AC plug-in G3->S5 (+VW on), b = power button S5->S0, c = shutdown S0->S5, d = Deep Sleep S5->DS5->S5, e = AC loss from S0, f = watchdog reset from S5, g = S0ix from S0"},
-	{"vw", cmd_vw, 3, "<s3|s4|s5|pltrst|susstat|suswarn|oobrst> <0|1>  send a PCH VWire"},
+	{"scen", cmd_scen, 2, "<a..h> [c10|and]  a = AC plug-in G3->S5 (+VW on), b = power button S5->S0, c = shutdown S0->S5, d = Deep Sleep S5->DS5->S5, e = AC loss from S0, f = watchdog reset from S5, g = S0ix from S0, h <c10|and> = S0ix with HOST_C10", 3},
+	{"vw", cmd_vw, 3, "<s3|s4|s5|pltrst|susstat|suswarn|oobrst|c10> <0|1>  send a PCH VWire"},
 	{"g3", cmd_g3, 1, "back to G3: rails/AC off, eSPI in reset"},
 };
 
@@ -1696,7 +1786,9 @@ static void run_line(char *line)
 	}
 	for (size_t i = 0; i < ARRAY_SIZE(hcmds); i++) {
 		if (strcmp(argv[0], hcmds[i].name) == 0) {
-			if (argc != hcmds[i].argc) {
+			uint8_t amax = hcmds[i].argc_max ? hcmds[i].argc_max : hcmds[i].argc;
+
+			if (argc < hcmds[i].argc || argc > amax) {
 				out("usage: hdglue %s %s", hcmds[i].name, hcmds[i].help);
 				return;
 			}
