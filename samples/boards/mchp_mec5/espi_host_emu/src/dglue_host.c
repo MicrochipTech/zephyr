@@ -1578,19 +1578,27 @@ static void scen_g(void)
 	(void)set_out(O_PWRGD, 0);
 	k_msleep(T_S0IX_MS);
 	m_pg3 = mark_of(I_PG3V);
+	m_plt2 = mark_of(I_PLTRST2);
 	(void)set_out(O_PGS0IX, 0);
 	t_f = t_out_cyc;
 	t_pg3 = wait_from(I_PG3V, 0, 100u, m_pg3);
 	check(within(t_f, t_pg3, 1000u),
 	      "G4 PWRGD_S0IX low in S0ix: PWR_GOOD_3V falls within 1 ms", dt_us(t_f, t_pg3),
 	      t_pg3 != 0u);
+	t_plt2 = wait_from(I_PLTRST2, 0, 10u, m_plt2);
+	if (t_plt2 != 0u) {
+		printk("[scen] info  PLTRST_2# fell with PWR_GOOD_3V: ");
+		print_us(dt_us(t_f, t_plt2));
+		printk(" (PCI_RST_x# is gated by PWRGD_STATE)\n");
+	}
 
-	/* 5. PCH: power good lost -> platform reset (Target: detection cleared) */
-	m_plt2 = mark_of(I_PLTRST2);
+	/* 5. PCH: power good lost -> platform reset (Target: detection
+	 * cleared). PLTRST_2# is already low from PWRGD_STATE: check the level.
+	 */
 	t_plt = put_vw(VW_PLTRST, 0);
-	t_plt2 = wait_from(I_PLTRST2, 0, 100u, m_plt2);
-	check(within(t_plt, t_plt2, 10000u), "G5 PCH resets the platform: PLTRST_2# low",
-	      dt_us(t_plt, t_plt2), t_plt2 != 0u);
+	k_msleep(T_S0IX_MS);
+	check(t_plt != 0u && gpio_pin_get_dt(&ins[I_PLTRST2]) == 0,
+	      "G5 PCH resets the platform (PLTRST# VWire low): PLTRST_2# low", 0u, false);
 	out("[scen] >>> Target should print 'PLTRST# low -> S0ix detection reads 0'");
 
 	/* 6. Recovery to S0: S0ix wires idle, PSU back, PLTRST# released */
