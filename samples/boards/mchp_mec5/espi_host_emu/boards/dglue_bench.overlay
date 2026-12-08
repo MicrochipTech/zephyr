@@ -26,7 +26,8 @@
  *   0 Host GPIO003 TP40.2  <- Target GPIO106 DPWROK
  *   1 Host GPIO202 J10.5   <- Target GPIO226 RSMRST#
  *   2 Host GPIO004 TP40.1  <- Target GPIO062 PWR_GOOD_3V (SYS_PWROK)
- *   3 Host GPIO140 TP252.1 <- Target GPIO125 PLTRST_2#
+ *   3 Host GPIO140 TP252.1 <- Target GPIO125 PLTRST_2# (pull-down here, as
+ *     the board pull-down: holds it low while the Target output floats)
  *   4 Host GPIO057 J10.2   <- Target GPIO057 PS_ON# (open drain: pull-up here)
  *   5 Host GPIO132 TP252.2 <- Target GPIO121 SIO_PWRBTN# (EC -> PCH button)
  *
@@ -50,7 +51,7 @@
 		dglue-in-gpios = <MCHP_GPIO_DECODE_003 GPIO_ACTIVE_HIGH>,
 				 <MCHP_GPIO_DECODE_202 GPIO_ACTIVE_HIGH>,
 				 <MCHP_GPIO_DECODE_004 GPIO_ACTIVE_HIGH>,
-				 <MCHP_GPIO_DECODE_140 GPIO_ACTIVE_HIGH>,
+				 <MCHP_GPIO_DECODE_140 (GPIO_ACTIVE_HIGH | GPIO_PULL_DOWN)>,
 				 <MCHP_GPIO_DECODE_057 (GPIO_ACTIVE_HIGH | GPIO_PULL_UP)>,
 				 <MCHP_GPIO_DECODE_132 GPIO_ACTIVE_HIGH>;
 	};
