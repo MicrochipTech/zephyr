@@ -51,6 +51,8 @@ struct ps2_xec_data {
 	struct k_sem tx_lock;
 	/* set by ps2_disable_callback(), cleared by ps2_enable_callback() */
 	bool inhibited;
+	/* set while ps2_xec_write() holds the channel inhibited before TX */
+	bool tx_prep;
 	ATOMIC_DEFINE(pm_policy_state_flag, PS2_XEC_PM_POLICY_STATE_FLAG_COUNT);
 };
 
@@ -113,24 +115,30 @@ static int ps2_xec_write(const struct device *dev, uint8_t value)
 	const struct ps2_xec_config *const config = dev->config;
 	struct ps2_xec_data *const data = dev->data;
 	struct ps2_regs *const regs = config->regs;
-	int i = 0;
-
-	uint8_t __attribute__((unused)) temp;
+	unsigned int key;
+	int i;
 
 	if (k_sem_take(&data->tx_lock, K_NO_WAIT)) {
 		return -EACCES;
 	}
-	/* Allow the PS2 controller to complete a RX transaction. This
-	 * is because the channel may be actively receiving data.
-	 * In addition, it is necessary to wait for a previous TX
-	 * transaction to complete. The PS2 block has a single
-	 * FSM.
+
+	/* Allow the PS2 controller to complete a RX transaction, the ISR
+	 * to handle a received byte and a previous TX transaction to
+	 * complete: the PS2 block has a single FSM.
+	 * Check and inhibit with interrupts locked, so a reception that
+	 * starts after the check is cut off before its 10th clock: the
+	 * hardware discards it.
 	 */
-	while (((regs->STATUS & (MCHP_PS2_STATUS_RX_BUSY | MCHP_PS2_STATUS_TX_IDLE)) !=
-		MCHP_PS2_STATUS_TX_IDLE) &&
-	       (i < PS2_TIMEOUT)) {
+	for (i = 0; i < PS2_TIMEOUT; i++) {
+		key = irq_lock();
+		if ((regs->STATUS & (MCHP_PS2_STATUS_RX_BUSY | MCHP_PS2_STATUS_RXD_RDY |
+				     MCHP_PS2_STATUS_TX_IDLE)) == MCHP_PS2_STATUS_TX_IDLE) {
+			/* Idle: leave the loop with interrupts still locked */
+			break;
+		}
+		/* Busy: unlock, so the ISR can read a waiting byte */
+		irq_unlock(key);
 		k_busy_wait(50);
-		i++;
 	}
 
 	if (unlikely(i == PS2_TIMEOUT)) {
@@ -142,19 +150,25 @@ static int ps2_xec_write(const struct device *dev, uint8_t value)
 	/* Released by the ISR when the transmission ends */
 	ps2_xec_pm_policy_state_lock_get(data, PS2_XEC_PM_POLICY_STATE_TX_FLAG);
 
-	/* Inhibit ps2 controller and clear status register */
+	/* Interrupts are still locked from the check. Inhibit, and keep the
+	 * channel inhibited in the ISR until TX starts.
+	 */
+	data->tx_prep = true;
 	regs->CTRL = 0x00;
+	irq_unlock(key);
 
-	/* Read to clear data ready bit in the status register*/
-	temp = regs->TRX_BUFF;
 	k_sleep(K_MSEC(1));
+
+	key = irq_lock();
 	regs->STATUS = MCHP_PS2_STATUS_RW1C_MASK;
+	data->tx_prep = false;
 
 	/* Switch the interface to TX mode and enable state machine */
 	regs->CTRL = MCHP_PS2_CTRL_TR_TX | MCHP_PS2_CTRL_EN;
 
 	/* Write value to TX/RX register */
 	regs->TRX_BUFF = value;
+	irq_unlock(key);
 
 	k_sem_give(&data->tx_lock);
 
@@ -166,16 +180,47 @@ static int ps2_xec_inhibit_interface(const struct device *dev)
 	const struct ps2_xec_config *const config = dev->config;
 	struct ps2_xec_data *const data = dev->data;
 	struct ps2_regs *const regs = config->regs;
+	unsigned int key;
+	int i;
 
 	if (k_sem_take(&data->tx_lock, K_MSEC(10)) != 0) {
 		return -EACCES;
 	}
 
+	/* Inhibit only when no byte is being received or waiting to be
+	 * read, and no transmission is running
+	 */
+	for (i = 0; i < PS2_TIMEOUT; i++) {
+		key = irq_lock();
+		if ((regs->STATUS & (MCHP_PS2_STATUS_RX_BUSY | MCHP_PS2_STATUS_RXD_RDY |
+				     MCHP_PS2_STATUS_TX_IDLE)) == MCHP_PS2_STATUS_TX_IDLE) {
+			/* Idle: leave the loop with interrupts still locked */
+			break;
+		}
+		/* Busy: unlock, so the ISR can read a waiting byte */
+		irq_unlock(key);
+		k_busy_wait(50);
+	}
+
+	if (unlikely(i == PS2_TIMEOUT)) {
+		key = irq_lock();
+	}
+
 	data->inhibited = true;
 	regs->CTRL = 0x00;
+	/* After a time-out, drop a byte cut off after its 10th clock. Kept,
+	 * it would hold the clock low after the release. The datasheet gives
+	 * no time for RDATA_RDY in this case, only up to 1.6 us after the
+	 * 11th clock (t8).
+	 */
+	k_busy_wait(2);
+	if (regs->STATUS & MCHP_PS2_STATUS_RXD_RDY) {
+		(void)regs->TRX_BUFF;
+	}
 	regs->STATUS = MCHP_PS2_STATUS_RW1C_MASK;
 	soc_ecia_girq_status_clear(config->girq_id, config->girq_bit);
 	k_irq_clear_pending(config->isr_nvic);
+	irq_unlock(key);
 
 	k_sem_give(&data->tx_lock);
 
@@ -297,7 +342,7 @@ static void ps2_xec_isr(const struct device *dev)
 		LOG_ERR("TX time out: %0x", status);
 	}
 
-	if (status & MCHP_PS2_STATUS_TX_IDLE) {
+	if ((status & MCHP_PS2_STATUS_TX_IDLE) && !data->tx_prep) {
 		/* Transfer completed or timed out (a TX time-out also sets
 		 * XMIT_IDLE), release the lock to enter low power mode.
 		 * XMIT_IDLE is a level status: the flag makes this a no-op when
@@ -308,9 +353,9 @@ static void ps2_xec_isr(const struct device *dev)
 
 	/* The control register reverts to RX automatically after
 	 * transmitting the data. Keep the channel inhibited while
-	 * callbacks are disabled.
+	 * callbacks are disabled or a write prepares the TX.
 	 */
-	regs->CTRL = data->inhibited ? 0x00 : MCHP_PS2_CTRL_EN;
+	regs->CTRL = (data->inhibited || data->tx_prep) ? 0x00 : MCHP_PS2_CTRL_EN;
 }
 
 static DEVICE_API(ps2, ps2_xec_driver_api) = {
