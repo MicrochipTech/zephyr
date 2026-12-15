@@ -71,9 +71,38 @@ before.
 ## Start-up order
 
 1. Start the **Target** (`app_dglue`). It waits for the
-   Host with all glue outputs low.
-2. Reset this **Host**. Expect `hdglue ready: type 'hdglue help'`.
-3. `hdglue g3`, then `hdglue scen a`, then any of `scen b` to `scen g` (`scen h <c10|and>` needs a matching Target build).
+   Host with all glue outputs low. Power the Target first: the Host
+   outputs would otherwise drive into an unpowered Target.
+2. Reset this **Host** (also right after flashing it). Expect
+   `hdglue ready: type 'hdglue help'`.
+3. `hdglue g3`, then `hdglue scen a`, then the run order below.
+
+## Run order
+
+Each scenario starts in the state the previous one ends in:
+
+| Step | Command | Start → end |
+|---|---|---|
+| 1 | `hdglue g3` | → G3 |
+| 2 | `scen a` | G3 → S5 |
+| 3 | `scen b` | S5 → S0 |
+| 4 | `scen c` | S0 → S5 |
+| 5 | `scen d` | S5 → S5 |
+| 6 | `scen f` | S5 → S5 (the Target reboots) |
+| 7 | `scen b` | S5 → S0 |
+| 8 | `scen g` | S0 → S0 |
+| 9 | `scen e` | S0 → G3 |
+
+- `scen h <c10|and>` runs from S0 in place of step 8 and needs a matching
+  Target build.
+- After step 9, or after a failed scenario, start again with `hdglue g3`
+  and `scen a`.
+- Scenario F with the real watchdog needs the Target image in SPI flash and
+  no debugger attached (the watchdog pauses while the CPU is halted).
+- F6 fails on this bench: the Target glue drives PLTRST_2# high while the
+  Target is in chip reset (about 49 ms with the watchdog reset), so the
+  "no edge" check sees a pulse. PWR_GOOD_3V and PS_ON# stay off. See the
+  bench notes in `app_dglue/README.md`.
 
 ## Commands
 
