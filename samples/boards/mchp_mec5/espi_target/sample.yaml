@@ -4,6 +4,7 @@ tests:
   sample.boards.mchp_mec.espi_target:
     build_only: true
     platform_allow:
+      - mec172xevb_assy6906
       - mec_assy6941/mec1753_qsz
     tags:
       - drivers
