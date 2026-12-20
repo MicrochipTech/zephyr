@@ -53,6 +53,12 @@ static int wdt_xec_setup(const struct device *dev, uint8_t options)
 		return -EINVAL;
 	}
 
+	/* The pause is the PM suspend action, which only system managed PM runs on sleep */
+	if (!(IS_ENABLED(CONFIG_PM) && IS_ENABLED(CONFIG_PM_DEVICE_SYSTEM_MANAGED)) &&
+	    (options & WDT_OPT_PAUSE_IN_SLEEP)) {
+		return -ENOTSUP;
+	}
+
 	data->pause_in_sleep = (options & WDT_OPT_PAUSE_IN_SLEEP) != 0;
 
 	if (options & WDT_OPT_PAUSE_HALTED_BY_DBG) {
