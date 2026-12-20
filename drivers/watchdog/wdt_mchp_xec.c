@@ -172,6 +172,7 @@ static void wdt_xec_isr(const struct device *dev)
 		data->cb(dev, 0);
 	}
 
+	regs->STS = MCHP_WDT_STS_EVENT_IRQ;
 	soc_ecia_girq_status_clear(cfg->girq, cfg->girq_pos);
 
 	regs->IEN &= ~MCHP_WDT_IEN_EVENT_IRQ_EN;
