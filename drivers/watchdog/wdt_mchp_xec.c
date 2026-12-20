@@ -147,10 +147,7 @@ static int wdt_xec_feed(const struct device *dev, int channel_id)
 	struct wdt_xec_config const *cfg = dev->config;
 	struct wdt_regs *regs = cfg->regs;
 
-	ARG_UNUSED(dev);
-	ARG_UNUSED(channel_id);
-
-	if (!(regs->CTRL & MCHP_WDT_CTRL_EN)) {
+	if (channel_id != 0 || !(regs->CTRL & MCHP_WDT_CTRL_EN)) {
 		return -EINVAL;
 	}
 
