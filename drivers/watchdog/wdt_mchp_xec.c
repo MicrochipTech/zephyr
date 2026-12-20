@@ -107,6 +107,10 @@ static int wdt_xec_install_timeout(const struct device *dev,
 		return -EINVAL;
 	}
 
+	if (config->window.max == 0U || config->window.max > MCHP_WDT_LOAD_REG_MASK) {
+		return -EINVAL;
+	}
+
 	regs->LOAD = 0;
 
 	data->cb = config->callback;
