@@ -99,8 +99,11 @@ static int wdt_xec_install_timeout(const struct device *dev,
 		return -EBUSY;
 	}
 
+	if (data->timeout_installed) {
+		return -ENOMEM;
+	}
+
 	if (config->window.min > 0U) {
-		data->timeout_installed = false;
 		return -EINVAL;
 	}
 
