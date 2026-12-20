@@ -33,6 +33,7 @@ struct wdt_xec_data {
 	wdt_callback_t cb;
 	bool timeout_installed;
 	bool pause_in_sleep;
+	bool reset_none;
 };
 
 static int wdt_xec_setup(const struct device *dev, uint8_t options)
@@ -111,18 +112,26 @@ static int wdt_xec_install_timeout(const struct device *dev,
 		return -EINVAL;
 	}
 
+	switch (config->flags & WDT_FLAG_RESET_MASK) {
+	case WDT_FLAG_RESET_SOC:
+		data->reset_none = false;
+		break;
+	case WDT_FLAG_RESET_NONE:
+		data->reset_none = true;
+		break;
+	default:
+		return -ENOTSUP;
+	}
+
 	regs->LOAD = 0;
 
 	data->cb = config->callback;
-	if (data->cb) {
+	if (data->cb || data->reset_none) {
 		regs->CTRL |= MCHP_WDT_CTRL_MODE_IRQ;
 		regs->IEN |= MCHP_WDT_IEN_EVENT_IRQ_EN;
 
 		LOG_DBG("WDT callback enabled");
 	} else {
-		/* Setting WDT_FLAG_RESET_SOC or not will have no effect:
-		 * even after the cb, if anything is done, SoC will reset
-		 */
 		regs->CTRL &= ~MCHP_WDT_CTRL_MODE_IRQ;
 		regs->IEN &= ~MCHP_WDT_IEN_EVENT_IRQ_EN;
 
@@ -166,16 +175,22 @@ static void wdt_xec_isr(const struct device *dev)
 	struct wdt_xec_data *data = dev->data;
 	struct wdt_regs *regs = cfg->regs;
 
+	/* The expiry cleared the mode bit; set it again so the chip does not reset */
+	if (data->reset_none) {
+		regs->CTRL |= MCHP_WDT_CTRL_MODE_IRQ;
+	} else {
+		regs->IEN &= ~MCHP_WDT_IEN_EVENT_IRQ_EN;
+	}
+
+	/* Clear before the callback so an expiry inside it raises the interrupt again */
+	regs->STS = MCHP_WDT_STS_EVENT_IRQ;
+	soc_ecia_girq_status_clear(cfg->girq, cfg->girq_pos);
+
 	LOG_DBG("WDT ISR");
 
 	if (data->cb) {
 		data->cb(dev, 0);
 	}
-
-	regs->STS = MCHP_WDT_STS_EVENT_IRQ;
-	soc_ecia_girq_status_clear(cfg->girq, cfg->girq_pos);
-
-	regs->IEN &= ~MCHP_WDT_IEN_EVENT_IRQ_EN;
 }
 
 #ifdef CONFIG_PM_DEVICE
