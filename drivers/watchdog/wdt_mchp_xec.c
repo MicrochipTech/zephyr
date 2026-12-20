@@ -75,9 +75,7 @@ static int wdt_xec_disable(const struct device *dev)
 	struct wdt_xec_data *data = dev->data;
 	struct wdt_regs *regs = cfg->regs;
 
-	if (!(regs->CTRL & MCHP_WDT_CTRL_EN)) {
-		return -EALREADY;
-	}
+	bool running = (regs->CTRL & MCHP_WDT_CTRL_EN) != 0;
 
 	regs->CTRL &= ~MCHP_WDT_CTRL_EN;
 	data->timeout_installed = false;
@@ -85,7 +83,7 @@ static int wdt_xec_disable(const struct device *dev)
 
 	LOG_DBG("WDT Disabled");
 
-	return 0;
+	return running ? 0 : -EFAULT;
 }
 
 static int wdt_xec_install_timeout(const struct device *dev,
