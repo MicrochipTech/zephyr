@@ -938,7 +938,11 @@ static int init_acpi_ec1(const struct device *dev)
 #ifdef CONFIG_ESPI_PERIPHERAL_EC_HOST_CMD
 	bar_val = MCHP_ESPI_IO_BAR_HOST_ADDR_SET(CONFIG_ESPI_PERIPHERAL_HOST_CMD_DATA_PORT_NUM);
 #elif CONFIG_ESPI_PERIPHERAL_HOST_IO_PVT
-	bar_val = MCHP_ESPI_IO_BAR_HOST_ADDR_SET(CONFIG_ESPI_PERIPHERAL_HOST_IO_PVT_PORT_NUM);
+	/* The Kconfig port number is already in the BAR host address field */
+	BUILD_ASSERT((CONFIG_ESPI_PERIPHERAL_HOST_IO_PVT_PORT_NUM &
+		      ~MCHP_ESPI_IO_BAR_HOST_ADDR_MASK) == 0U,
+		     "ESPI_PERIPHERAL_HOST_IO_PVT_PORT_NUM must be in bits [31:16]");
+	bar_val = CONFIG_ESPI_PERIPHERAL_HOST_IO_PVT_PORT_NUM;
 #else
 	if (xec_acpi_ec1_cfg.host_mem_addr != UINT32_MAX) {
 		xec_espi_mbar_host_set(devcfg->mc_base_addr, MEMB_ACPI_EC1,
