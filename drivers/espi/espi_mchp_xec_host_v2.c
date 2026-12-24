@@ -849,7 +849,6 @@ static const struct xec_acpi_ec_config xec_acpi_ec1_cfg = {
 	.ibf_ecia_info = DT_PROP_BY_IDX(XEC_AEC1_NODE, girqs, 0),
 	.obe_ecia_info = DT_PROP_BY_IDX(XEC_AEC1_NODE, girqs, 1),
 	.host_mem_addr = DT_PROP_OR(XEC_AEC1_NODE, host_mem, UINT32_MAX),
-	.host_io_addr = DT_PROP_OR(XEC_AEC1_NODE, host_io, UINT16_MAX),
 	.obf_sirq_slot_val = MCHP_ESPI_IO_SIRQ_DIS,
 };
 
@@ -948,10 +947,6 @@ static int init_acpi_ec1(const struct device *dev)
 		      ~MCHP_ESPI_IO_BAR_HOST_ADDR_MASK) == 0U,
 		     "ESPI_PERIPHERAL_HOST_IO_PVT_PORT_NUM must be in bits [31:16]");
 	bar_val = CONFIG_ESPI_PERIPHERAL_HOST_IO_PVT_PORT_NUM;
-#else
-	if (xec_acpi_ec1_cfg.host_io_addr != UINT16_MAX) {
-		bar_val = MCHP_ESPI_IO_BAR_HOST_ADDR_SET((uint32_t)xec_acpi_ec1_cfg.host_io_addr);
-	}
 #endif
 
 	regs->IOHBAR[IOB_ACPI_EC1] = bar_val | MCHP_ESPI_IO_BAR_HOST_VALID;
