@@ -1034,18 +1034,19 @@ static int init_acpi_ec_bars(const struct device *dev, const struct xec_acpi_ec_
 		iob_value |= MCHP_ESPI_IO_BAR_HOST_VALID;
 	}
 
+	/* The PORT_NUM symbols are defined only when their channel is enabled */
 	if (io_bar_idx == IOB_ACPI_EC2) {
-		if (IS_ENABLED(CONFIG_ESPI_PERIPHERAL_HOST_IO_PVT2)) {
-			iob_value = CONFIG_ESPI_PERIPHERAL_HOST_IO_PVT2_PORT_NUM;
-			iob_value = MCHP_ESPI_IO_BAR_HOST_ADDR_SET(iob_value);
-			iob_value |= MCHP_ESPI_IO_BAR_HOST_VALID;
-		}
+#ifdef CONFIG_ESPI_PERIPHERAL_HOST_IO_PVT2
+		iob_value = CONFIG_ESPI_PERIPHERAL_HOST_IO_PVT2_PORT_NUM;
+		iob_value = MCHP_ESPI_IO_BAR_HOST_ADDR_SET(iob_value);
+		iob_value |= MCHP_ESPI_IO_BAR_HOST_VALID;
+#endif
 	} else if (io_bar_idx == IOB_ACPI_EC3) {
-		if (IS_ENABLED(CONFIG_ESPI_PERIPHERAL_HOST_IO_PVT3)) {
-			iob_value = CONFIG_ESPI_PERIPHERAL_HOST_IO_PVT3_PORT_NUM;
-			iob_value = MCHP_ESPI_IO_BAR_HOST_ADDR_SET(iob_value);
-			iob_value |= MCHP_ESPI_IO_BAR_HOST_VALID;
-		}
+#ifdef CONFIG_ESPI_PERIPHERAL_HOST_IO_PVT3
+		iob_value = CONFIG_ESPI_PERIPHERAL_HOST_IO_PVT3_PORT_NUM;
+		iob_value = MCHP_ESPI_IO_BAR_HOST_ADDR_SET(iob_value);
+		iob_value |= MCHP_ESPI_IO_BAR_HOST_VALID;
+#endif
 	} else {
 		return -EINVAL;
 	}
