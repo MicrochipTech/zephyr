@@ -850,7 +850,7 @@ static const struct xec_acpi_ec_config xec_acpi_ec1_cfg = {
 	.obe_ecia_info = DT_PROP_BY_IDX(XEC_AEC1_NODE, girqs, 1),
 	.host_mem_addr = DT_PROP_OR(XEC_AEC1_NODE, host_mem, UINT32_MAX),
 	.host_io_addr = DT_PROP_OR(XEC_AEC1_NODE, host_io, UINT16_MAX),
-	.obf_sirq_slot_val = MCHP_ESPI_IO_SIRQ_DIS,
+	.obf_sirq_slot_val = CONFIG_ESPI_PERIPHERAL_XEC_ACPI_EC1_OBF_SIRQ_SLOT,
 };
 
 static void acpi_ec1_ibf_isr(const struct device *dev)
@@ -1077,7 +1077,7 @@ static const struct xec_acpi_ec_config xec_acpi_ec2_cfg = {
 	.obe_ecia_info = DT_PROP_BY_IDX(XEC_AEC2_NODE, girqs, 1),
 	.host_mem_addr = DT_PROP_OR(XEC_AEC2_NODE, host_mem, UINT32_MAX),
 	.host_io_addr = DT_PROP_OR(XEC_AEC2_NODE, host_io, UINT16_MAX),
-	.obf_sirq_slot_val = MCHP_ESPI_IO_SIRQ_DIS,
+	.obf_sirq_slot_val = CONFIG_ESPI_PERIPHERAL_XEC_ACPI_EC2_OBF_SIRQ_SLOT,
 };
 
 static void acpi_ec2_ibf_isr(const struct device *dev)

@@ -147,11 +147,29 @@ config ESPI_PERIPHERAL_XEC_MAILBOX_SMI_SIRQ_SLOT
 
 endif # ESPI_PERIPHERAL_XEC_MAILBOX
 
+config ESPI_PERIPHERAL_XEC_ACPI_EC1_OBF_SIRQ_SLOT
+	int "XEC ACPI EC1 OBF Serial-IRQ slot number"
+	depends on ESPI_PERIPHERAL_EC_HOST_CMD || ESPI_PERIPHERAL_HOST_IO_PVT
+	default 255
+	range 0 255
+	help
+	  Serial-IRQ slot number for the ACPI EC1 Output Buffer Full interrupt
+	  to the Host. Range is 0 - 255 where 255 is disabled.
+
 config ESPI_PERIPHERAL_XEC_ACPI_EC2
 	bool "SoC ACPI EC 2 over eSPI"
 	help
 	  Enable ACPI EC2 interface accessible via Host I/O over the
 	  ESPI Peripheral Channel.
+
+config ESPI_PERIPHERAL_XEC_ACPI_EC2_OBF_SIRQ_SLOT
+	int "XEC ACPI EC2 OBF Serial-IRQ slot number"
+	depends on ESPI_PERIPHERAL_HOST_IO_PVT2
+	default 255
+	range 0 255
+	help
+	  Serial-IRQ slot number for the ACPI EC2 Output Buffer Full interrupt
+	  to the Host. Range is 0 - 255 where 255 is disabled.
 
 config ESPI_PERIPHERAL_XEC_ACPI_EC3
 	bool "SoC ACPI EC 3 over eSPI"
